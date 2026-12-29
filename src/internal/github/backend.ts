@@ -2,7 +2,11 @@ import { BridgeError } from '../errors.js';
 import { gitBlobSha } from '../git-object.js';
 import { CONFLICT_MESSAGE } from '../messages.js';
 import { normalizeTreeEntries, type TreeEntry } from '../tree.js';
-import { validatePlanAgainstSnapshot, type UpdatePlan } from '../update.js';
+import {
+  assertProjectedTreeEntryLimit,
+  validatePlanAgainstSnapshot,
+  type UpdatePlan,
+} from '../update.js';
 import { createCredentialTokenResolver } from '../backend.js';
 import { GitHubTransport } from './transport.js';
 import type { RepositoryBackend, RepositorySnapshot } from '../backend.js';
@@ -10,6 +14,7 @@ import type { NormalizedConfig } from '../config.js';
 
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const MAX_CACHED_TREES = 8;
+const MAX_RECONCILIATION_COMMITS = 16;
 
 function revisionConflict(): BridgeError {
   return new BridgeError(409, 'revision_conflict', CONFLICT_MESSAGE);
@@ -27,7 +32,7 @@ function outcomeUnknown(): BridgeError {
   return new BridgeError(
     503,
     'commit_outcome_unknown',
-    'The save outcome could not be confirmed. Reload the editor to check for your changes before retrying.',
+    'The save outcome could not be confirmed, so the save was NOT confirmed. Copy your changes if needed, reload the editor to check whether they are present, and only reapply them if they are missing.',
     { retryable: true },
   );
 }
@@ -141,6 +146,7 @@ export class GitHubBackend implements RepositoryBackend {
 
     const baseEntries = await this.getTree(head.treeOid, input.signal);
     validatePlanAgainstSnapshot(input.plan, baseEntries);
+    assertProjectedTreeEntryLimit(input.plan, baseEntries, this.limits.maxTreeEntries);
 
     const outcome = await this.transport.createCommit(
       {
@@ -165,6 +171,8 @@ export class GitHubBackend implements RepositoryBackend {
     }
 
     // Ambiguous mutation: reconcile branch state before returning anything.
+    // Walk a bounded ancestry from the current head so a later unrelated push
+    // cannot hide a commit that already landed with our marker and parent.
     let state;
     try {
       state = await this.transport.getBranchState(input.signal);
@@ -174,19 +182,36 @@ export class GitHubBackend implements RepositoryBackend {
 
     if (state.headOid === head.commitOid) throw commitNotApplied();
 
-    if (
-      state.parentOid === head.commitOid &&
-      hasRequestMarker(state.messageBody, input.requestId)
-    ) {
-      let entries: TreeEntry[];
-      try {
-        entries = await this.getTree(state.treeOid, input.signal);
-      } catch {
-        throw resultTreeUnavailable();
+    let current = state;
+    let examined = 0;
+    for (;;) {
+      examined += 1;
+      if (current.parentOid === head.commitOid) {
+        if (hasRequestMarker(current.messageBody, input.requestId)) {
+          let entries: TreeEntry[];
+          try {
+            entries = await this.getTree(current.treeOid, input.signal);
+          } catch {
+            throw resultTreeUnavailable();
+          }
+          return { snapshotId: current.headOid, treeId: current.treeOid, entries };
+        }
+        // The branch moved with a commit on top of the original base that does
+        // not carry this request's marker: our mutation definitely did not land.
+        throw revisionConflict();
       }
-      return { snapshotId: state.headOid, treeId: state.treeOid, entries };
-    }
 
-    throw revisionConflict();
+      if (current.parentOid === null || examined >= MAX_RECONCILIATION_COMMITS) {
+        // History does not reach the original base within the bound, so the
+        // outcome cannot be proven either way. Never guess or retry.
+        throw outcomeUnknown();
+      }
+
+      try {
+        current = await this.transport.getCommitState(current.parentOid, input.signal);
+      } catch {
+        throw outcomeUnknown();
+      }
+    }
   }
 }

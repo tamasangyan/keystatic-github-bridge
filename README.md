@@ -3,7 +3,7 @@
 A standalone package that lets editors use the existing Keystatic UI with site credentials, without GitHub accounts or repository access. Each site supplies its own Keystatic schema/config, authentication settings, repository and target branch. A save creates a single Git commit that the site's deployment pipeline can pick up.
 
 > **Status: private, unpublished implementation.**
-> `package.json` keeps `"private": true` and `"license": "UNLICENSED"`, and there is no license file; license, npm namespace and the credential strategy are still open owner decisions (#4). No npm publish or release automation is configured, and PR #20 is not merged.
+> `package.json` keeps `"private": true` and `"license": "UNLICENSED"`, and there is no license file; license, npm namespace and the credential strategy are still open owner decisions (#4). No npm publish or release automation is configured.
 
 Background and acceptance criteria: [tamasangyan/levine#15](https://github.com/tamasangyan/levine/issues/15).
 
@@ -78,7 +78,7 @@ Tokens are only placed in GitHub `Authorization` headers on the server. They are
 
 `createBridge` validates config synchronously and throws `BridgeConfigError` with a secret-free message. It fails closed when required settings are missing or invalid:
 
-- `keystatic`: existing Keystatic config with `storage: { kind: 'local' }`. Schema paths are derived from collections, singletons, asset fields, and content-field directories. Unsupported/ambiguous shapes (missing/extra wildcards, overlapping content/media scopes, malformed formats or `contentField` paths, unknown field kinds, cyclic schemas, unsafe paths) are rejected. `storage.pathPrefix` is rejected because it is ambiguous for this protocol.
+- `keystatic`: existing Keystatic config with `storage: { kind: 'local' }`. Schema paths are derived from collections, singletons, asset fields, and content-field directories. Entry-relative/co-located files beneath an entry directory are permitted only when the schema actually stores such files (a content/assets field or an asset field without a directory); text-only entries and entries with only external media directories cannot write unrelated siblings. Unsupported/ambiguous shapes (missing/extra wildcards, overlapping content/media scopes, malformed formats or `contentField` paths, unknown field kinds, cyclic schemas, unsafe paths) are rejected. `storage.pathPrefix` is rejected because it is ambiguous for this protocol.
 - `github.repository` (`owner/name`), `github.branch`, and `credentials` are required unless explicit development filesystem editing is configured. Repository and branch are server-controlled and never read from client requests.
 - `auth` is required and must provide `authenticate(request)`.
 - `trustedOrigins` is a non-empty array of exact origins. Wildcards, credentials, paths, queries and fragments are rejected.
@@ -121,7 +121,7 @@ Defaults are exported as `DEFAULT_LIMITS`; override individual fields with `limi
 | `maxApiResponseBytes`  |  12 MiB | Maximum GitHub API response body read                   |
 | `requestTimeoutMs`     |  15,000 | Timeout for one GitHub API request                      |
 
-Exceeding a body/upload/count/path limit returns HTTP 413 with a specific error code. See [docs/security.md](docs/security.md) for rate limiting guidance and the full error model.
+Exceeding a body/upload/count/path limit returns HTTP 413 with a specific error code. Updates also check the projected tree entry count (blobs plus directories) before mutating either backend, so a save can never commit and then push the repository over `maxTreeEntries`. See [docs/security.md](docs/security.md) for rate limiting guidance and the full error model.
 
 ## Protocol (pinned compatibility target: `@keystatic/core@0.6.10`)
 
@@ -143,7 +143,7 @@ Ancestor directory entries (`type: "tree"`, `mode: "040000"`) are included in pa
 
 ### `GET /blob/{sha}/{path}`
 
-Returns raw blob bytes for a permitted path from the snapshot. The `{path}` is decoded exactly once and rejected if it contains traversal, dot segments, backslashes, NUL/control characters, non-NFC Unicode, percent-encoded separators/percent signs, or other ambiguous encodings. The blob SHA must match the snapshot entry for that path. An optional `X-Keystatic-Revision` header reads from the named snapshot instead of the current branch head.
+Returns raw blob bytes for a permitted path from the snapshot. The `{path}` is decoded exactly once and rejected if it contains traversal, dot segments, backslashes, NUL/control characters, non-NFC Unicode, `?`, `#`, percent-encoded separators/percent signs, or other ambiguous encodings. The blob SHA must match the snapshot entry for that path. A valid signed `X-Keystatic-Revision` header is required; reads are always pinned to that snapshot and never fall back to the latest branch head (a missing revision returns 428 `revision_required`).
 
 ### `POST /update`
 
@@ -156,18 +156,19 @@ Requires `Content-Type: application/json`, an authenticated request with trusted
 }
 ```
 
-- Every addition, deletion and base-64 payload is validated before any commit; duplicates, add+delete on the same path, ancestor/descendant conflicts, out-of-scope or unsafe paths, missing deletions and structural conflicts with the base snapshot are rejected.
+- Every addition, deletion and base-64 payload is validated before any commit; duplicates, add+delete on the same path, ancestor/descendant conflicts, out-of-scope or unsafe paths, missing deletions, structural conflicts with the base snapshot, and updates whose projected tree would exceed `maxTreeEntries` are rejected before any backend mutation.
 - A rename is an addition and deletion in the same atomic commit.
-- Missing revisions return 428 `revision_required`; malformed/tampered/mismatched revisions return 400 `invalid_revision`; stale revisions (branch moved, including unrelated pushes) return 409 `revision_conflict` without committing, retrying or force-pushing. The conflict message tells the editor the work was not saved and remains in the editor, with copy/discard/reload/reapply guidance.
+- Missing revisions return 428 `revision_required`; malformed/tampered/mismatched revisions return 400 `invalid_revision`; stale revisions (branch moved, including unrelated pushes) return 409 `revision_conflict` without committing, retrying or force-pushing. Error bodies are safe plain text (not JSON) because unmodified Keystatic displays them verbatim; conflict and invalid-revision messages tell the editor the work was not saved and remains in the editor, with copy/discard/reload/reapply guidance.
 - A successful update returns the resulting filtered tree array (as `/tree` would) plus a new `X-Keystatic-Revision` header.
 
 ### GitHub transport behavior
 
 Each update checks the branch head, validates against the base snapshot and performs **one** Git commit with GitHub GraphQL `createCommitOnBranch` using `expectedHeadOid` set to the base commit OID. Commit messages include a random request marker in the body.
 
-- There is no force-push path and no automatic retry on conflict.
-- If a mutation times out, fails over the network, returns HTTP 5xx or returns a malformed/missing commit response, the transport reconciles by reading the branch head before doing anything else. If the head is still the base commit, the update is reported as not applied and retryable (503 `commit_not_applied`). If the head advanced to the commit carrying the matching request marker and parent, that commit landed and its resulting tree is returned. If another commit moved the branch, the result is 409 `revision_conflict`; if reconciliation itself fails, 503 `commit_outcome_unknown` is returned without a second commit.
+- There is no force-push path and no automatic retry on conflict; exactly one mutation is issued per update request.
+- If a mutation times out, fails over the network, returns HTTP 5xx, returns a malformed/missing commit response, or returns an ambiguous GraphQL error (for example `INTERNAL`), the transport reconciles by reading the branch head and walking a bounded first-parent ancestry before doing anything else. If the head is still the base commit, the update is reported as not applied and retryable (503 `commit_not_applied`). If a commit with the matching request marker and original base parent is found in that bounded ancestry, that commit landed and its resulting tree is returned. If the branch moved to another commit on top of the original base without the marker, the result is 409 `revision_conflict`. If reconciliation itself fails or the ancestry bound is exhausted before reaching the original base, 503 `commit_outcome_unknown` is returned without a second commit.
 - Permission failures, branch protection, rate limits, missing resources, timeouts, malformed responses and oversized payloads map to safe, actionable errors. Raw GitHub messages, tokens and payloads are never returned or logged.
+- GitHub REST blob reads accept GitHub's real wrapped base64 response shape (60-character LF lines escaped in JSON), normalize only those line breaks before strict canonical decoding, size the response limit for the escaped wrapping, and still verify both the declared size and the Git blob SHA.
 
 ## Editor concurrency adapter (`/client`)
 
@@ -202,7 +203,7 @@ The browser concurrency suite (`tests/browser`) drives the unmodified `@keystati
 - `createBasicAuth({ username, password, realm? })` returns an `AuthProvider` with `authenticate`, `check` (401 challenge or null) and `protect` (wraps a handler). Credentials are compared via SHA-256 digests using constant-time byte comparison. Challenges use `WWW-Authenticate: Basic realm="...", charset="UTF-8"`.
 - Every API operation requires successful authentication. The core never emits CORS headers; `OPTIONS` is rejected rather than answered with permissive preflight.
 - Requests require HTTPS (except the explicit loopback development exception), a trusted origin and host, and state-changing requests require `Origin`, `Host` and safe `Sec-Fetch-Site` values. Mismatched or missing headers are rejected before authentication or GitHub access.
-- Error responses are JSON and always have the shape `{ "error": { "code", "message", "retryable"? } }`.
+- Error responses are safe plain text (`text/plain; charset=utf-8`) with no raw upstream detail, tokens or JSON envelope; the stable code is carried in the `X-Keystatic-Error` header and retryability in `X-Keystatic-Retryable: true` when applicable. This matches unmodified Keystatic 0.6.10, which displays error response text verbatim.
 
 ## Next.js wiring
 
@@ -261,6 +262,6 @@ CI (`.github/workflows/ci.yml`) runs install, typecheck, lint, format check, tes
 ## Pending work and open decisions
 
 - **#4 (open):** GitHub App-only vs. fine-grained PAT, npm namespace/name, and license choice. The package stays private and `UNLICENSED`; no license file is present, and no concrete PAT adapter was added.
-- **#12+:** Runnable examples, portability checks against a second schema, compatibility matrix, release documentation, and publication are out of scope for this branch. The package has not been published and PR #20 is not merged.
+- **#12+:** Runnable examples, portability checks against a second schema, compatibility matrix, release documentation, and publication are out of scope for this work. The package has not been published.
 - **Version widening:** Only `@keystatic/core@0.6.10` is supported. Any upgrade must re-run the browser concurrency matrix and protocol checks; the adapter is intentionally version-coupled and is not a stable Keystatic protocol guarantee.
 - The Stage 2 gate report and protocol contract live on PR #19 / `feat/protocol-concurrency-gate`; they are referenced here and not copied or merged into this branch.

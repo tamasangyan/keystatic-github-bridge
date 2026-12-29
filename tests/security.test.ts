@@ -90,7 +90,9 @@ describe('request boundary and CSRF protection', () => {
     for (const [label, promise, status, code] of cases) {
       const response = await promise;
       expect(response.status, label).toBe(status);
-      expect(await response.json(), label).toMatchObject({ error: { code } });
+      expect(response.headers.get('x-keystatic-error'), label).toBe(code);
+      expect(response.headers.get('content-type'), label).toContain('text/plain');
+      expect(await response.text(), label).not.toContain('{"error"');
       expect(response.headers.get('access-control-allow-origin'), label).toBeNull();
     }
     expect(github.calls).toHaveLength(0);
@@ -106,7 +108,8 @@ describe('request boundary and CSRF protection', () => {
       { headers: { 'sec-fetch-site': 'cross-site' } },
     );
     expect(response.status).toBe(403);
-    expect(await response.json()).toMatchObject({ error: { code: 'csrf_rejected' } });
+    expect(response.headers.get('x-keystatic-error')).toBe('csrf_rejected');
+    expect(await response.text()).toBe('Cross-site requests are not allowed.');
     expect(github.createCommitCalls).toBe(0);
   });
 
@@ -144,7 +147,8 @@ describe('request boundary and CSRF protection', () => {
       origin: 'http://editor.example',
     });
     expect(hostedHttp.status).toBe(403);
-    expect(await hostedHttp.json()).toMatchObject({ error: { code: 'https_required' } });
+    expect(hostedHttp.headers.get('x-keystatic-error')).toBe('https_required');
+    expect(await hostedHttp.text()).toBe('HTTPS is required.');
     expect(github.calls).toHaveLength(0);
 
     const devGithub = new FakeGitHub({ files: defaultFiles });
@@ -167,9 +171,8 @@ describe('request boundary and CSRF protection', () => {
       host: '127.0.0.1',
     });
     expect(otherLoopbackWithTrustedHttps.status).toBe(403);
-    expect(await otherLoopbackWithTrustedHttps.json()).toMatchObject({
-      error: { code: 'https_required' },
-    });
+    expect(otherLoopbackWithTrustedHttps.headers.get('x-keystatic-error')).toBe('https_required');
+    expect(await otherLoopbackWithTrustedHttps.text()).toBe('HTTPS is required.');
   });
 
   it('rejects insecure HTTP when NODE_ENV=production even if development flags remain', async () => {
@@ -252,8 +255,10 @@ describe('unsupported repository shapes fail closed', () => {
     const bridge = createBridge(createTestConfig(github));
     const response = await makeTreeRequest(bridge);
     expect(response.status).toBe(500);
+    expect(response.headers.get('x-keystatic-error')).toBe('unsupported_repository_entry');
     const text = await response.text();
-    expect(text).toContain('unsupported_repository_entry');
+    expect(text.length).toBeGreaterThan(0);
+    expect(text).not.toContain('{"error"');
     expect(text).not.toContain(entry.path);
     expect(text).not.toContain('fake-github-token');
     expect(github.createCommitCalls).toBe(0);
@@ -275,9 +280,7 @@ describe('unsupported repository shapes fail closed', () => {
     const traversalBridge = createBridge(createTestConfig(traversalGithub));
     const traversal = await makeTreeRequest(traversalBridge);
     expect(traversal.status).toBe(500);
-    expect(await traversal.json()).toMatchObject({
-      error: { code: 'unsupported_repository_entry' },
-    });
+    expect(traversal.headers.get('x-keystatic-error')).toBe('unsupported_repository_entry');
   });
 
   it('rejects updates when the base snapshot contains a symlink without writing', async () => {
@@ -296,9 +299,7 @@ describe('unsupported repository shapes fail closed', () => {
       deletions: [],
     });
     expect(response.status).toBe(500);
-    expect(await response.json()).toMatchObject({
-      error: { code: 'unsupported_repository_entry' },
-    });
+    expect(response.headers.get('x-keystatic-error')).toBe('unsupported_repository_entry');
     expect(github.createCommitCalls).toBe(0);
   });
 });
@@ -357,7 +358,8 @@ describe('error and secret leakage', () => {
     } as RequestInit & { duplex: 'half' });
     const response = await bridge(request);
     expect(response.status).toBe(413);
-    expect(await response.json()).toMatchObject({ error: { code: 'payload_too_large' } });
+    expect(response.headers.get('x-keystatic-error')).toBe('payload_too_large');
+    expect(await response.text()).toContain('exceeds the configured size limit');
     expect(github.createCommitCalls).toBe(0);
   });
 

@@ -6,7 +6,11 @@ import { gitBlobSha, gitTreeSha } from './git-object.js';
 import { CONFLICT_MESSAGE } from './messages.js';
 import { randomId } from './crypto.js';
 import { validateSafeRepoPath } from './paths.js';
-import { validatePlanAgainstSnapshot, type UpdatePlan } from './update.js';
+import {
+  assertProjectedTreeEntryLimit,
+  validatePlanAgainstSnapshot,
+  type UpdatePlan,
+} from './update.js';
 import type { RepositoryBackend, RepositorySnapshot } from './backend.js';
 import type { BridgeLimits } from '../types.js';
 import type { TreeEntry } from './tree.js';
@@ -332,6 +336,7 @@ export class FilesystemBackend implements RepositoryBackend {
     const before = await this.buildSnapshot();
     if (before.rootSha !== input.baseSnapshotId) throw revisionConflict();
     validatePlanAgainstSnapshot(input.plan, before.entries);
+    assertProjectedTreeEntryLimit(input.plan, before.entries, this.limits.maxTreeEntries);
 
     // Validate every target before touching the filesystem.
     const additionTargets: { path: string; absolutePath: string; bytes: Uint8Array }[] = [];

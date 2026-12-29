@@ -88,10 +88,17 @@ describe('development filesystem backend', () => {
       const target = entries.find((entry) => entry.path === 'src/content/posts/hello/extra.mdoc');
       expect(target).toBeDefined();
       const blob = await bridge(
-        devRequest(`/blob/${target?.sha}/src/content/posts/hello/extra.mdoc`),
+        devRequest(`/blob/${target?.sha}/src/content/posts/hello/extra.mdoc`, {
+          headers: { 'x-keystatic-revision': revision },
+        }),
       );
       expect(blob.status).toBe(200);
       expect(await blob.text()).toBe('extra');
+
+      const noRevision = await bridge(
+        devRequest(`/blob/${target?.sha}/src/content/posts/hello/extra.mdoc`),
+      );
+      expect(noRevision.status).toBe(428);
 
       const outOfScope = await bridge(devRequest(`/blob/${target?.sha}/README.md`));
       expect(outOfScope.status).toBe(403);
@@ -140,7 +147,8 @@ describe('development filesystem backend', () => {
         deletions: [],
       });
       expect(stale.status).toBe(409);
-      expect(await stale.json()).toMatchObject({ error: { code: 'revision_conflict' } });
+      expect(stale.headers.get('x-keystatic-error')).toBe('revision_conflict');
+      expect(await stale.text()).toContain('Your work was NOT saved');
     });
   });
 
@@ -157,7 +165,8 @@ describe('development filesystem backend', () => {
         deletions: [],
       });
       expect(response.status).toBe(409);
-      expect(await response.json()).toMatchObject({ error: { code: 'revision_conflict' } });
+      expect(response.headers.get('x-keystatic-error')).toBe('revision_conflict');
+      expect(await response.text()).toContain('Your work was NOT saved');
       await expect(lstat(join(root, 'src/content/posts/hello/new.mdoc'))).rejects.toThrow();
     });
   });
@@ -200,9 +209,8 @@ describe('development filesystem backend', () => {
         const bridge = createBridge(devConfig(root));
         const response = await bridge(devRequest('/tree'));
         expect(response.status).toBe(500);
-        expect(await response.json()).toMatchObject({
-          error: { code: 'unsupported_repository_entry' },
-        });
+        expect(response.headers.get('x-keystatic-error')).toBe('unsupported_repository_entry');
+        expect(await response.text()).toMatch(/not supported/i);
       } finally {
         const { rm } = await import('node:fs/promises');
         await rm(outside, { recursive: true, force: true });
@@ -217,9 +225,8 @@ describe('development filesystem backend', () => {
       const bridge = createBridge(devConfig(root));
       const response = await bridge(devRequest('/tree'));
       expect(response.status).toBe(500);
-      expect(await response.json()).toMatchObject({
-        error: { code: 'unsupported_repository_entry' },
-      });
+      expect(response.headers.get('x-keystatic-error')).toBe('unsupported_repository_entry');
+      expect(await response.text()).toMatch(/Git|metadata/i);
     });
   });
 

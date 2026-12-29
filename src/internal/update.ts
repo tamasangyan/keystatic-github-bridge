@@ -228,3 +228,36 @@ export function validatePlanAgainstSnapshot(plan: UpdatePlan, entries: readonly 
     }
   }
 }
+
+/**
+ * Rejects an update that would push the resulting repository tree over
+ * `maxTreeEntries` (blobs plus their ancestor directories) before either
+ * backend mutates the repository.
+ */
+export function assertProjectedTreeEntryLimit(
+  plan: UpdatePlan,
+  entries: readonly TreeEntry[],
+  maxTreeEntries: number,
+): void {
+  const blobs = new Set<string>();
+  for (const entry of entries) {
+    if (entry.type === 'blob') blobs.add(entry.path);
+  }
+  for (const path of plan.deletions) blobs.delete(path);
+  for (const addition of plan.additions) blobs.add(addition.path);
+
+  const directories = new Set<string>();
+  for (const path of blobs) {
+    const segments = path.split('/');
+    for (let i = 1; i < segments.length; i += 1) {
+      directories.add(segments.slice(0, i).join('/'));
+    }
+  }
+  if (blobs.size + directories.size > maxTreeEntries) {
+    throw new BridgeError(
+      413,
+      'limit_exceeded',
+      'The update would make the repository tree exceed the configured entry limit.',
+    );
+  }
+}

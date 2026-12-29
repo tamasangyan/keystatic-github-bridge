@@ -2,9 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { decodeBlobPath, validateSafeRepoPath } from '../src/internal/paths.js';
 import {
   decodeBase64,
+  decodeBase64Url,
+  decodeGitHubBlobBase64,
   encodeBase64,
   encodeBase64Url,
-  decodeBase64Url,
 } from '../src/internal/base64.js';
 
 describe('safe repository paths', () => {
@@ -26,6 +27,8 @@ describe('safe repository paths', () => {
     ['src/./content', 'path_traversal'],
     ['src\\content', 'path_backslash'],
     ['src/%2e%2e/secret', 'path_percent'],
+    ['src/content/posts/bad#path.json', 'path_fragment'],
+    ['src/content/posts/bad?path.json', 'path_query'],
     ['src/content\u0000evil', 'path_control'],
     ['src/.git/config', 'path_git_metadata'],
     ['src/.GIT/config', 'path_git_metadata'],
@@ -71,6 +74,8 @@ describe('blob path decoding', () => {
     'src/file%25name',
     'src\\file',
     'src/file/',
+    'src/content/posts/bad%23path.json',
+    'src/content/posts/bad%3Fpath.json',
   ])('rejects ambiguous or unsafe encoded path %j', (raw) => {
     expect(() => decodeBlobPath(raw, 512)).toThrow();
   });
@@ -111,5 +116,40 @@ describe('strict base64', () => {
     expect(() => decodeBase64Url('a')).toThrow();
     expect(() => decodeBase64Url('a+b')).toThrow();
     expect(() => decodeBase64Url('****')).toThrow();
+  });
+
+  it(
+    'decodes canonical payloads at the 4 MiB and 5 MiB limits without regex stack overflow',
+    { timeout: 30_000 },
+    () => {
+      for (const size of [4 * 1024 * 1024, 5 * 1024 * 1024]) {
+        const bytes = new Uint8Array(size);
+        bytes[0] = 1;
+        bytes[Math.floor(size / 2)] = 2;
+        bytes[size - 1] = 3;
+        const encoded = encodeBase64(bytes);
+        expect(encoded.length).toBe(Math.ceil(size / 3) * 4);
+        const decoded = decodeBase64(encoded);
+        expect(decoded.byteLength).toBe(size);
+        expect(decoded[0]).toBe(1);
+        expect(decoded[Math.floor(size / 2)]).toBe(2);
+        expect(decoded[size - 1]).toBe(3);
+      }
+    },
+  );
+
+  it('accepts only GitHub LF/CRLF wrapping around strict base64', () => {
+    const bytes = new Uint8Array(200).map((_, index) => index % 251);
+    const encoded = encodeBase64(bytes);
+    const lines: string[] = [];
+    for (let offset = 0; offset < encoded.length; offset += 60) {
+      lines.push(encoded.slice(offset, offset + 60));
+    }
+    const lfWrapped = `${lines.join('\n')}\n`;
+    expect(Array.from(decodeGitHubBlobBase64(lfWrapped))).toEqual(Array.from(bytes));
+    expect(Array.from(decodeGitHubBlobBase64(lines.join('\r\n')))).toEqual(Array.from(bytes));
+    expect(() => decodeGitHubBlobBase64(`${encoded.slice(0, 4)} ${encoded.slice(4)}`)).toThrow();
+    expect(() => decodeGitHubBlobBase64(`${encoded.slice(0, 4)}\r${encoded.slice(4)}`)).toThrow();
+    expect(() => decodeGitHubBlobBase64(`${encoded.slice(0, 4)}\n****`)).toThrow();
   });
 });

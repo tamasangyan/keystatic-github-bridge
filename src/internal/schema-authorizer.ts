@@ -18,6 +18,7 @@ interface CollectionRule {
   readonly glob: Glob;
   readonly extension: string;
   readonly indexLayout: boolean;
+  readonly colocated: boolean;
 }
 
 interface SingletonRule {
@@ -25,6 +26,7 @@ interface SingletonRule {
   readonly base: readonly string[];
   readonly extension: string;
   readonly indexLayout: boolean;
+  readonly colocated: boolean;
 }
 
 interface PrefixRule {
@@ -249,9 +251,14 @@ function collectMediaDirectories(
   schema: Record<string, unknown>,
   label: string,
   maxPathBytes: number,
-): string[] {
+): { directories: string[]; needsColocation: boolean } {
   const directories = new Set<string>();
   const active = new Set<object>();
+  // Keystatic writes entry-relative files (content/assets bodies, component
+  // assets and asset fields without an explicit directory) beneath the entry
+  // directory. Only schemas that actually use such fields may access siblings
+  // of their data file.
+  let needsColocation = false;
 
   const walk = (field: unknown, fieldLabel: string): void => {
     if (!isPlainObject(field)) {
@@ -272,7 +279,10 @@ function collectMediaDirectories(
           const formKind = field.formKind;
           if (formKind === undefined || formKind === 'slug') return;
           if (formKind === 'asset') {
-            if (field.directory === undefined) return;
+            if (field.directory === undefined) {
+              needsColocation = true;
+              return;
+            }
             const dir = normalizeDirectory(
               field.directory,
               `${fieldLabel}.directory`,
@@ -282,6 +292,7 @@ function collectMediaDirectories(
             return;
           }
           if (formKind === 'content' || formKind === 'assets') {
+            needsColocation = true;
             if (formKind === 'content' && field.contentExtension !== undefined) {
               if (
                 typeof field.contentExtension !== 'string' ||
@@ -343,7 +354,7 @@ function collectMediaDirectories(
   for (const [name, field] of Object.entries(schema)) {
     walk(field, `${label}.schema.${name}`);
   }
-  return [...directories];
+  return { directories: [...directories], needsColocation };
 }
 
 function parseCollectionRule(
@@ -392,6 +403,7 @@ function parseCollectionRule(
   }
 
   const extension = resolveFormat(entry, label);
+  const media = collectMediaDirectories(schema, label, maxPathBytes);
   const rule: CollectionRule = {
     kind: 'collection',
     base,
@@ -399,12 +411,12 @@ function parseCollectionRule(
     glob,
     extension,
     indexLayout: parsed.trailingSlash,
+    colocated: media.needsColocation,
   };
-  const mediaDirs = collectMediaDirectories(schema, label, maxPathBytes);
   return {
     rule,
     scope: { kind: 'collection', segments: base },
-    mediaDirs,
+    mediaDirs: media.directories,
   };
 }
 
@@ -424,17 +436,18 @@ function parseSingletonRule(
     maxPathBytes,
   });
   const extension = resolveFormat(entry, label);
+  const media = collectMediaDirectories(schema, label, maxPathBytes);
   const rule: SingletonRule = {
     kind: 'singleton',
     base: parsed.segments,
     extension,
     indexLayout: parsed.trailingSlash,
+    colocated: media.needsColocation,
   };
-  const mediaDirs = collectMediaDirectories(schema, label, maxPathBytes);
   return {
     rule,
     scope: { kind: 'singleton', segments: parsed.segments },
-    mediaDirs,
+    mediaDirs: media.directories,
   };
 }
 
@@ -465,10 +478,13 @@ function matchesCollection(rule: CollectionRule, segments: readonly string[]): b
 
   if (rule.glob === '*') {
     if (rule.indexLayout) {
-      // Entry directory is base/<slug>/<suffix>; any file beneath it is permitted, including index<ext>.
-      const requiredPrefix = 1 + rule.suffix.length + 1;
-      if (rest.length < requiredPrefix) return false;
-      return equalSegments(rest.slice(1, 1 + rule.suffix.length), rule.suffix);
+      // Entry directory is base/<slug>/<suffix>; the data file is index<ext>.
+      const entryPrefixLength = 1 + rule.suffix.length;
+      if (rest.length < entryPrefixLength + 1) return false;
+      if (!equalSegments(rest.slice(1, 1 + rule.suffix.length), rule.suffix)) return false;
+      if (rule.colocated) return true;
+      const last = rest[rest.length - 1];
+      return rest.length === entryPrefixLength + 1 && last === `index${rule.extension}`;
     }
 
     if (rest.length === 1 + rule.suffix.length) {
@@ -483,7 +499,9 @@ function matchesCollection(rule: CollectionRule, segments: readonly string[]): b
       return equalSegments(rest.slice(1, 1 + rule.suffix.length - 1), rule.suffix.slice(0, -1));
     }
 
-    // Co-located files beneath base/<slug>/<suffix>/.
+    // Files beneath base/<slug>/<suffix>/ are co-located with the entry and only
+    // permitted when the schema actually stores entry-relative files.
+    if (!rule.colocated) return false;
     if (rest.length >= 1 + rule.suffix.length + 1) {
       return equalSegments(rest.slice(1, 1 + rule.suffix.length), rule.suffix);
     }
@@ -492,22 +510,31 @@ function matchesCollection(rule: CollectionRule, segments: readonly string[]): b
 
   // glob === '**' (no trailing suffix is supported for this glob).
   if (rule.indexLayout) {
-    // Nested directory entries and their co-located files all live at least two segments below base.
-    return rest.length >= 2;
+    if (rest.length < 2) return false;
+    if (rule.colocated) return true;
+    const last = rest[rest.length - 1];
+    return last === `index${rule.extension}`;
   }
-  if (rest.length >= 2) return true;
-  const last = rest[0];
+  if (rule.colocated && rest.length >= 2) return true;
+  const last = rest[rest.length - 1];
   if (last === undefined) return false;
   return last.endsWith(rule.extension) && last.length > rule.extension.length;
 }
 
 function matchesSingleton(rule: SingletonRule, segments: readonly string[]): boolean {
   if (rule.indexLayout) {
-    // Everything beneath the singleton directory (including index<ext>) is permitted.
-    return prefixMatches(rule.base, segments) && segments.length >= rule.base.length + 1;
+    // Data file is <base>/index<ext>; siblings beneath <base>/ require schema support.
+    if (!prefixMatches(rule.base, segments) || segments.length < rule.base.length + 1) return false;
+    if (rule.colocated) return true;
+    const last = segments[segments.length - 1];
+    return segments.length === rule.base.length + 1 && last === `index${rule.extension}`;
   }
   // Outer layout: data file is <base-with-extension>, co-located files live under <base>/...
-  if (prefixMatches(rule.base, segments) && segments.length >= rule.base.length + 1) {
+  if (
+    rule.colocated &&
+    prefixMatches(rule.base, segments) &&
+    segments.length >= rule.base.length + 1
+  ) {
     return true;
   }
   if (segments.length !== rule.base.length) return false;

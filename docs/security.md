@@ -6,7 +6,7 @@ This document covers the security properties of `keystatic-github-bridge`, its r
 
 - **Server-side secrets.** The bridge holds GitHub credentials, repository/branch configuration and the revision signing secret. None of these are sent to browser code. The browser only sees the Keystatic local protocol endpoints, opaque signed revision tokens, and the per-tab draft-base sidecar needed by `/client`.
 - **Server-controlled scope.** Repository, branch, Keystatic schema and trusted origins come only from server configuration. No request parameter, header or body can change them.
-- **Fail closed.** Invalid or incomplete configuration throws `BridgeConfigError` at handler creation. Unexpected internal errors and upstream failures become generic JSON errors; raw upstream messages, tokens and payloads are not returned or logged.
+- **Fail closed.** Invalid or incomplete configuration throws `BridgeConfigError` at handler creation. Unexpected internal errors and upstream failures become generic safe plain-text errors; raw upstream messages, tokens and payloads are not returned or logged.
 
 ## Request processing order
 
@@ -26,12 +26,12 @@ The authorizer is built from the existing Keystatic config (`storage.kind` must 
 
 - Collection paths must contain exactly one whole `*` or `**` glob segment and have a non-empty base directory. `**` cannot have a trailing suffix.
 - Singleton paths cannot contain globs. Default paths follow Keystatic (`<name>/*/` for collections, `<name>/` for singletons).
-- Registered data file names use the resolved data/content-field extension (`.yaml`, `.json`, `.mdoc`, etc.). Files co-located with an entry/singleton directory are allowed beneath that directory.
+- Registered data file names use the resolved data/content-field extension (`.yaml`, `.json`, `.mdoc`, etc.). Files co-located with an entry/singleton directory are allowed beneath that directory only when the schema actually stores entry-relative files (a content/assets field or an asset field without an explicit `directory`); text-only entries and entries with only external media directories cannot write unrelated siblings.
 - Asset `directory` and content-field `directories` declarations authorize recursive media prefixes.
 - Content/singleton scopes may not overlap each other or explicit media directories (which would make ownership ambiguous or widen access beyond the declared location). Nested media directories are allowed as they only describe a union.
 - Unsupported field kinds/form kinds, cyclic schemas, unsafe declared paths, absolute paths, backslashes, percent encodings, `.git` segments and non-NFC Unicode are rejected.
 
-Repository paths are validated everywhere for: repository-relative form (no leading/trailing slash or empty segments), no `.`/`..` segments, no backslash, no `%` (ambiguous encoding), no NUL/control/bidi-format characters, well-formed NFC Unicode, no `.git`/`.gitmodules` segments, and the configured byte limit. Blob URL paths are percent-decoded once and rejected if they contain encoded separators, encoded dots or a literal `%` after decoding.
+Repository paths are validated everywhere for: repository-relative form (no leading/trailing slash or empty segments), no `.`/`..` segments, no backslash, no `%` (ambiguous encoding), no `?` or `#` (the unmodified Keystatic 0.6.10 UI embeds blob paths unencoded in a URL and cannot reliably fetch or save them), no NUL/control/bidi-format characters, well-formed NFC Unicode, no `.git`/`.gitmodules` segments, and the configured byte limit. Blob URL paths are percent-decoded once and rejected if they contain encoded separators, encoded dots, `?`/`#`, or a literal `%` after decoding.
 
 Repository snapshots also fail closed if they contain symbolic links (`120000`), submodules (`160000`/`commit`), unsupported modes, duplicate entries, missing ancestor trees, conflicting file/directory paths, unsafe paths or more entries than `maxTreeEntries`.
 
@@ -39,33 +39,36 @@ Repository snapshots also fail closed if they contain symbolic links (`120000`),
 
 Default limits (all configurable through `limits`; values must be positive safe integers and omitted values keep their defaults):
 
-| Limit                  | Default | Exceeded behavior                                                                                                                                                   |
-| ---------------------- | ------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `maxBodyBytes`         |  16 MiB | 413 `payload_too_large`; checked from `Content-Length` when present and enforced while streaming                                                                    |
-| `maxBlobBytes`         |   5 MiB | 413 `blob_too_large` for an added file or requested blob                                                                                                            |
-| `maxTotalDecodedBytes` |  10 MiB | 413 `limit_exceeded` for the sum of decoded additions                                                                                                               |
-| `maxUpdateFiles`       |     100 | 413 `limit_exceeded` for additions + deletions                                                                                                                      |
-| `maxPathBytes`         |     512 | 400 `invalid_path` when exceeded                                                                                                                                    |
-| `maxTreeEntries`       |  25,000 | 500 `repository_tree_too_large` for snapshots exceeding it                                                                                                          |
-| `maxApiResponseBytes`  |  12 MiB | 502 `invalid_github_response` (or a more specific safe error where mapped)                                                                                          |
-| `requestTimeoutMs`     |  15,000 | Read timeouts: 504 `github_timeout`; mutation timeouts reconcile before returning 503 `commit_not_applied`, 409 `revision_conflict` or 503 `commit_outcome_unknown` |
+| Limit                  | Default | Exceeded behavior                                                                                                                                                                                          |
+| ---------------------- | ------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `maxBodyBytes`         |  16 MiB | 413 `payload_too_large`; checked from `Content-Length` when present and enforced while streaming                                                                                                           |
+| `maxBlobBytes`         |   5 MiB | 413 `blob_too_large` for an added file or requested blob                                                                                                                                                   |
+| `maxTotalDecodedBytes` |  10 MiB | 413 `limit_exceeded` for the sum of decoded additions                                                                                                                                                      |
+| `maxUpdateFiles`       |     100 | 413 `limit_exceeded` for additions + deletions                                                                                                                                                             |
+| `maxPathBytes`         |     512 | 400 `invalid_path` when exceeded                                                                                                                                                                           |
+| `maxTreeEntries`       |  25,000 | Snapshot reads exceeding it return 500 `repository_tree_too_large`; updates whose projected entry count (blobs + directories) would exceed it return 413 `limit_exceeded` before either backend is mutated |
+| `maxApiResponseBytes`  |  12 MiB | 502 `invalid_github_response` (or a more specific safe error where mapped); blob response limits also account for GitHub's escaped LF base64 wrapping                                                      |
+| `requestTimeoutMs`     |  15,000 | Read timeouts: 504 `github_timeout`; mutation timeouts reconcile before returning 503 `commit_not_applied`, 409 `revision_conflict` or 503 `commit_outcome_unknown`                                        |
 
 Limits are never unbounded; unknown keys are rejected so a typo cannot silently disable a protection.
 
 ### Error response shape
 
-```json
-{ "error": { "code": "revision_conflict", "message": "...", "retryable": false } }
+Error bodies are safe plain text (`text/plain; charset=utf-8`), because unmodified Keystatic 0.6.10 displays the response body verbatim in a Notice and does not parse JSON errors. The stable error code is exposed in the `X-Keystatic-Error` response header, and retryable errors also carry `X-Keystatic-Retryable: true`.
+
+```text
+Conflict: the branch changed since this edit began, so the save was blocked. Your work was NOT saved and is still in the editor. Copy your changes if needed, discard the draft, reload the editor to load the latest content, then reapply them.
 ```
 
-`retryable` is present only when true. Messages contain no raw upstream text, request paths chosen by the client, credentials or stack traces. HTTP status codes include 400 (invalid request/JSON/path/revision/update), 401 (authentication), 403 (origin/host/HTTPS/path/permission/branch protection), 404, 405, 408 (cancelled), 409 (revision conflict), 413 (limits), 415 (content type), 428 (missing revision), 502/503/504 (safe upstream/transport failures). The browser client's local unknown-draft-base conflict is plain text with status 409 and `x-keystatic-conflict: draft-base-unknown` because unmodified Keystatic displays error bodies as text.
+Messages never contain raw upstream text, request paths chosen by the client, credentials, stack traces or JSON envelopes. HTTP status codes include 400 (invalid request/JSON/path/revision/update), 401 (authentication), 403 (origin/host/HTTPS/path/permission/branch protection), 404, 405, 408 (cancelled), 409 (revision conflict), 413 (limits), 415 (content type), 428 (missing revision), 502/503/504 (safe upstream/transport failures). The browser client's local unknown-draft-base conflict is plain text with status 409 and `x-keystatic-conflict: draft-base-unknown` because unmodified Keystatic displays error bodies as text.
 
 ## Revision and conflict model
 
 - Responses to `/tree`, `/blob` and `/update` carry `X-Keystatic-Revision`: `kgbr1.<base64url payload>.<base64url HMAC-SHA256>`. The payload identifies backend (`github`/`filesystem`), repository, branch and snapshot ID.
-- The signing secret (`revisionSigningSecret`, at least 32 bytes) must be shared by all server instances serving the same deployment. Rotating it invalidates outstanding editor revisions, which then fail closed with 400 `invalid_revision`; the editor must reload and reapply work.
+- The signing secret (`revisionSigningSecret`, at least 32 bytes) must be shared by all server instances serving the same deployment. Rotating it invalidates outstanding editor revisions, which then fail closed with 400 `invalid_revision`; the editor must copy work, discard the draft, reload and reapply as a fresh edit (a plain reload preserves the rejected draft token and stays blocked).
+- Blob reads require a valid signed revision and always resolve against that named snapshot; missing revisions return 428 `revision_required` and never fall back to the latest branch head.
 - Updates require a valid revision and compare it with the current branch head. Any branch head change since the snapshot, including an unrelated file, blocks the write with 409 `revision_conflict`. There is no rebase, force-push or automatic retry.
-- Ambiguous GitHub mutations are reconciled via branch head state and the per-commit request marker before returning; a second commit is never issued.
+- Ambiguous GitHub mutations (network/timeout/5xx/malformed responses and ambiguous GraphQL errors such as `INTERNAL`) are reconciled by walking a bounded first-parent ancestry from the branch head for a commit carrying the request marker with the original base parent. If found, that commit's tree is returned even if a later unrelated push advanced the head; if another commit sits directly on the original base without the marker the result is 409; if the bound is exhausted or reconciliation fails the outcome is reported as retryable 503 `commit_outcome_unknown`. A second commit is never issued.
 
 ## Browser client (`/client`)
 
@@ -110,5 +113,5 @@ The library deliberately does **not** implement a built-in rate limiter. Serverl
 - Only `@keystatic/core@0.6.10`'s local-editor protocol and browser adapter internals are targeted. Other Keystatic versions or storage modes are not supported.
 - The Next.js adapter requires the Node.js runtime; Edge runtime is not supported because configuration and the development filesystem backend use Node APIs. Basic Auth from `/auth` itself uses only Web Crypto/Web APIs and is suitable for Edge middleware.
 - Restored drafts with unknown or mismatched bases are conservatively blocked; there is no automatic merge or rebase. Recovery is copy changes, discard/reset the draft, reload, then reapply. A plain reload after a conflict restores the same blocked draft.
-- Unmodified Keystatic 0.6.10 cannot represent media paths containing `#`, `?` or `%` in its blob URL template; the bridge rejects such paths instead of guessing.
+- Unmodified Keystatic 0.6.10 cannot represent media paths containing `#`, `?` or `%` in its blob URL template; the bridge rejects such paths everywhere (schema, blob reads and updates) instead of guessing.
 - No GitHub App vs. PAT decision is made here (#4), no runnable example or portability matrix is included yet (#12+), and the package remains private/UNLICENSED with no npm publication.

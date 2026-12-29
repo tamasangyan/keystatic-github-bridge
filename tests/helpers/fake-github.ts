@@ -164,7 +164,7 @@ function simulateFailure(
 }
 
 export type EndpointName =
-  'branchHead' | 'commitTree' | 'tree' | 'blob' | 'branchState' | 'createCommit';
+  'branchHead' | 'commitTree' | 'tree' | 'blob' | 'branchState' | 'commitState' | 'createCommit';
 
 export class FakeGitHub {
   readonly owner: string;
@@ -414,6 +414,26 @@ export class FakeGitHub {
         });
       }
 
+      if (query.includes('KeystaticBridgeCommitState')) {
+        const failure = this.takeFailure('commitState');
+        if (failure) return simulateFailure(failure, init?.signal);
+        const commit = this.commits.get(String(variables.oid));
+        return jsonResponse(200, {
+          data: {
+            repository: {
+              object: commit
+                ? {
+                    oid: commit.oid,
+                    messageBody: commit.messageBody,
+                    tree: { oid: commit.treeOid },
+                    parents: { nodes: commit.parentOid ? [{ oid: commit.parentOid }] : [] },
+                  }
+                : null,
+            },
+          },
+        });
+      }
+
       if (query.includes('KeystaticBridgeCreateCommit')) {
         const failure = this.takeFailure('createCommit');
         const inputValue = variables.input as CreateCommitInput;
@@ -484,11 +504,20 @@ export class FakeGitHub {
       if (sha === undefined) return jsonResponse(404, { message: 'Not Found' });
       const bytes = this.blobs.get(sha);
       if (bytes === undefined) return jsonResponse(404, { message: 'Not Found' });
+      // Match GitHub REST's real blob shape: base64 wrapped at 60 chars with LF
+      // (escaped as "\\n" in JSON) plus the surrounding metadata fields.
+      const base64 = encodeBase64(bytes);
+      const lines: string[] = [];
+      for (let offset = 0; offset < base64.length; offset += 60) {
+        lines.push(base64.slice(offset, offset + 60));
+      }
       return jsonResponse(200, {
         sha,
+        node_id: `BLOB_${sha}`,
         size: bytes.byteLength,
+        url: `https://api.github.com/repos/${this.owner}/${this.name}/git/blobs/${sha}`,
+        content: lines.length > 0 ? `${lines.join('\n')}\n` : '',
         encoding: 'base64',
-        content: encodeBase64(bytes),
       });
     }
 

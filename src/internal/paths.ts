@@ -8,6 +8,8 @@ export type PathFailureReason =
   | 'path_empty_segment'
   | 'path_traversal'
   | 'path_percent'
+  | 'path_query'
+  | 'path_fragment'
   | 'path_backslash'
   | 'path_control'
   | 'path_unicode'
@@ -41,6 +43,10 @@ export function validateSafeRepoPath(path: unknown, maxBytes: number): PathValid
   if (path.endsWith('/')) return { ok: false, reason: 'path_trailing_slash' };
   if (path.includes('\\')) return { ok: false, reason: 'path_backslash' };
   if (path.includes('%')) return { ok: false, reason: 'path_percent' };
+  // The unmodified Keystatic 0.6.10 UI embeds blob paths unencoded in a URL,
+  // so '?' and '#' can never be fetched reliably and must not be writable.
+  if (path.includes('?')) return { ok: false, reason: 'path_query' };
+  if (path.includes('#')) return { ok: false, reason: 'path_fragment' };
   if (UNSAFE_CHARS.test(path)) return { ok: false, reason: 'path_control' };
   if (!isWellFormedUnicode(path) || path.normalize('NFC') !== path) {
     return { ok: false, reason: 'path_unicode' };
@@ -63,6 +69,10 @@ const FAILURE_MESSAGES: Record<PathFailureReason, string> = {
   path_empty_segment: 'The path must not contain empty segments.',
   path_traversal: 'The path must not contain "." or ".." segments.',
   path_percent: 'The path must not contain percent-encoded characters.',
+  path_query:
+    'The path must not contain "?" because the editor cannot fetch or save URL query characters.',
+  path_fragment:
+    'The path must not contain "#" because the editor cannot fetch or save URL fragment characters.',
   path_backslash: 'The path must not contain backslashes.',
   path_control: 'The path must not contain control or bidi-format characters.',
   path_unicode: 'The path must use unambiguous normalized Unicode.',

@@ -49,9 +49,9 @@ describe('createBasicAuth', () => {
       'Basic realm="Keystatic", charset="UTF-8"',
     );
     expect(response?.headers.get('cache-control')).toBe('no-store');
-    expect(await response?.json()).toEqual({
-      error: { code: 'unauthorized', message: 'Authentication required.' },
-    });
+    expect(response?.headers.get('content-type')).toContain('text/plain');
+    expect(response?.headers.get('x-keystatic-error')).toBe('unauthorized');
+    expect(await response?.text()).toBe('Authentication required.');
   });
 
   it('returns null from check() when authorized', async () => {

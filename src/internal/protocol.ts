@@ -1,6 +1,7 @@
 import { randomId } from './crypto.js';
 import { BridgeError } from './errors.js';
 import { binaryResponse, jsonResponse } from './http.js';
+import { INVALID_REVISION_MESSAGE, REVISION_REQUIRED_MESSAGE } from './messages.js';
 import { decodeBlobPath } from './paths.js';
 import { REVISION_HEADER, type RevisionPayload } from './revision.js';
 import { readRequestBody } from './security.js';
@@ -47,11 +48,7 @@ export class BridgeProtocol {
   private async verifyRevisionHeader(header: string): Promise<RevisionPayload> {
     const payload = await this.config.revisionSigner.verify(header, this.revisionContext());
     if (payload === null) {
-      throw new BridgeError(
-        400,
-        'invalid_revision',
-        'The base revision is invalid or does not match this bridge. Reload the editor before saving.',
-      );
+      throw new BridgeError(400, 'invalid_revision', INVALID_REVISION_MESSAGE);
     }
     return payload;
   }
@@ -78,14 +75,16 @@ export class BridgeProtocol {
       );
     }
 
+    // Guarded reads always resolve against a signed snapshot; a blob read
+    // without a revision must never fall back to the latest branch head.
     const revisionHeader = request.headers.get(REVISION_HEADER);
-    let snapshot: RepositorySnapshot;
-    if (revisionHeader !== null) {
-      const payload = await this.verifyRevisionHeader(revisionHeader);
-      snapshot = await this.backend.getSnapshotById(payload.snapshotId, { signal: request.signal });
-    } else {
-      snapshot = await this.backend.getCurrentSnapshot({ signal: request.signal });
+    if (revisionHeader === null || revisionHeader.length === 0) {
+      throw new BridgeError(428, 'revision_required', REVISION_REQUIRED_MESSAGE);
     }
+    const payload = await this.verifyRevisionHeader(revisionHeader);
+    const snapshot: RepositorySnapshot = await this.backend.getSnapshotById(payload.snapshotId, {
+      signal: request.signal,
+    });
 
     const bytes = await this.backend.readBlob(snapshot, path, blobSha, { signal: request.signal });
     const revision = await this.signRevision(snapshot.snapshotId);
@@ -105,11 +104,7 @@ export class BridgeProtocol {
 
     const revisionHeader = request.headers.get(REVISION_HEADER);
     if (revisionHeader === null || revisionHeader.length === 0) {
-      throw new BridgeError(
-        428,
-        'revision_required',
-        'A base revision is required for updates. Reload the editor before saving.',
-      );
+      throw new BridgeError(428, 'revision_required', REVISION_REQUIRED_MESSAGE);
     }
     const payload = await this.verifyRevisionHeader(revisionHeader);
 

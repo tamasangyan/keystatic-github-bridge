@@ -15,7 +15,6 @@ describe('schema path authorization', () => {
       'public/images/posts/hello/hero.png',
       'public/images/covers/hello/cover.jpg',
       'src/content/settings/index.json',
-      'src/content/settings/logo.png',
     ])('permits %s', (path) => {
       expect(authorizer.isAllowed(path)).toBe(true);
     });
@@ -30,6 +29,7 @@ describe('schema path authorization', () => {
       'public/images/other/hero.png',
       'public/images',
       'src/content/settings-other/index.json',
+      'src/content/settings/logo.png',
       'package.json',
     ])('denies %s', (path) => {
       expect(authorizer.isAllowed(path)).toBe(false);
@@ -323,7 +323,7 @@ describe('schema path authorization', () => {
         512,
       );
       expect(authorizer.isAllowed('src/content/posts/hello/en/index.yaml')).toBe(true);
-      expect(authorizer.isAllowed('src/content/posts/hello/en/image.png')).toBe(true);
+      expect(authorizer.isAllowed('src/content/posts/hello/en/image.png')).toBe(false);
       expect(authorizer.isAllowed('public/posts-media/x.png')).toBe(true);
       expect(authorizer.isAllowed('src/content/posts/hello/other/index.yaml')).toBe(false);
       expect(authorizer.isAllowed('src/content/posts/hello/index.yaml')).toBe(false);
@@ -344,11 +344,11 @@ describe('schema path authorization', () => {
         512,
       );
       expect(authorizer.isAllowed('src/content/posts/hello/en.yaml')).toBe(true);
-      expect(authorizer.isAllowed('src/content/posts/hello/en/image.png')).toBe(true);
+      expect(authorizer.isAllowed('src/content/posts/hello/en/image.png')).toBe(false);
       expect(authorizer.isAllowed('src/content/posts/hello/en')).toBe(false);
     });
 
-    it('supports singleton outer layout data and co-located files', () => {
+    it('supports singleton outer layout data and co-located files only when the schema needs them', () => {
       const authorizer = createPathAuthorizer(
         {
           storage: { kind: 'local' },
@@ -359,8 +359,28 @@ describe('schema path authorization', () => {
         512,
       );
       expect(authorizer.isAllowed('home.yaml')).toBe(true);
-      expect(authorizer.isAllowed('home/image.png')).toBe(true);
+      expect(authorizer.isAllowed('home/image.png')).toBe(false);
       expect(authorizer.isAllowed('home')).toBe(false);
+
+      const colocatedAuthorizer = createPathAuthorizer(
+        {
+          storage: { kind: 'local' },
+          singletons: {
+            home: {
+              path: 'home',
+              format: 'yaml',
+              schema: {
+                image: { kind: 'form', formKind: 'asset' },
+                body: { kind: 'form', formKind: 'content', contentExtension: '.mdoc' },
+              },
+            },
+          },
+        },
+        512,
+      );
+      expect(colocatedAuthorizer.isAllowed('home.yaml')).toBe(true);
+      expect(colocatedAuthorizer.isAllowed('home/image.png')).toBe(true);
+      expect(colocatedAuthorizer.isAllowed('home')).toBe(false);
 
       const defaultAuthorizer = createPathAuthorizer(
         {
@@ -370,7 +390,43 @@ describe('schema path authorization', () => {
         512,
       );
       expect(defaultAuthorizer.isAllowed('home/index.yaml')).toBe(true);
+      expect(defaultAuthorizer.isAllowed('home/private.js')).toBe(false);
       expect(defaultAuthorizer.isAllowed('home.yaml')).toBe(false);
+    });
+
+    it('grants unrelated sibling paths only when a field stores co-located files', () => {
+      const config = {
+        storage: { kind: 'local' },
+        collections: {
+          posts: {
+            path: 'content/posts/*',
+            format: 'json',
+            schema: {
+              title: { kind: 'form', formKind: 'slug' },
+              summary: { kind: 'form' },
+              cover: {
+                kind: 'form',
+                formKind: 'asset',
+                directory: 'public/images/posts',
+              },
+            },
+          },
+        },
+        singletons: {
+          settings: {
+            path: 'content/settings',
+            format: 'json',
+            schema: { siteTitle: { kind: 'form' }, tagline: { kind: 'form' } },
+          },
+        },
+      };
+      const authorizer = createPathAuthorizer(config, 512);
+      expect(authorizer.isAllowed('content/posts/hello-world.json')).toBe(true);
+      expect(authorizer.isAllowed('public/images/posts/hello-world/cover.png')).toBe(true);
+      expect(authorizer.isAllowed('content/settings.json')).toBe(true);
+      expect(authorizer.isAllowed('content/settings/private.js')).toBe(false);
+      expect(authorizer.isAllowed('content/posts/metadata/build.js')).toBe(false);
+      expect(authorizer.isAllowed('content/posts/hello-world/private.js')).toBe(false);
     });
   });
 });

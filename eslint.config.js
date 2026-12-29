@@ -14,6 +14,9 @@ export default tseslint.config(
       'tests/browser/dist-ui/**',
       'test-results/**',
       'playwright-report/**',
+      // The protocol/concurrency spike from PR #19 has its own package,
+      // typecheck and locked test suite; root lint must not interpret it.
+      'spikes/**',
     ],
   },
   js.configs.recommended,

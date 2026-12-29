@@ -1,4 +1,4 @@
-import { decodeBase64, encodeBase64 } from '../base64.js';
+import { decodeGitHubBlobBase64, encodeBase64 } from '../base64.js';
 import { concatBytes } from '../git-object.js';
 import { BridgeError } from '../errors.js';
 import { CONFLICT_MESSAGE } from '../messages.js';
@@ -144,6 +144,21 @@ function mapGraphQLErrors(errors: unknown): BridgeError {
     );
   }
   return new BridgeError(502, 'github_request_rejected', 'GitHub rejected the request.');
+}
+
+/**
+ * Only positively recognized GraphQL errors prove that a mutation was
+ * rejected before landing. INTERNAL/unknown errors are ambiguous because the
+ * commit may already have been applied and must be reconciled against the branch.
+ */
+function isDeterminateCommitRejection(error: BridgeError): boolean {
+  return (
+    error.code === 'revision_conflict' ||
+    error.code === 'branch_protected' ||
+    error.code === 'github_permission_denied' ||
+    error.code === 'github_resource_not_found' ||
+    error.code === 'github_rate_limited'
+  );
 }
 
 interface RawHttpResponse {
@@ -508,7 +523,12 @@ export class GitHubTransport {
     const owner = encodeURIComponent(this.options.repository.owner);
     const name = encodeURIComponent(this.options.repository.name);
     const url = `${this.options.apiBaseUrl}/repos/${owner}/${name}/git/blobs/${blobSha}`;
-    const encodedLimit = Math.ceil(maxBlobBytes / 3) * 4 + 8192;
+    const encodedLength = Math.ceil(maxBlobBytes / 3) * 4;
+    // GitHub wraps base64 content at 60 characters with LF, and JSON escapes
+    // each newline as two bytes ("\\n"). Size the wire limit for that wrapping
+    // plus a small JSON envelope (sha, node_id, url, size, encoding).
+    const wrappedLength = encodedLength + Math.ceil(encodedLength / 60) * 2;
+    const encodedLimit = wrappedLength + 8192;
     const maxResponseBytes = Math.min(this.options.limits.maxApiResponseBytes, encodedLimit);
     const response = await this.requestRead('GET', url, {
       maxResponseBytes,
@@ -532,7 +552,7 @@ export class GitHubTransport {
     }
     let bytes: Uint8Array;
     try {
-      bytes = decodeBase64(body.content);
+      bytes = decodeGitHubBlobBase64(body.content);
     } catch {
       throw invalidResponse();
     }
@@ -553,6 +573,83 @@ export class GitHubTransport {
       }
     }
     return bytes;
+  }
+
+  private parseCommitStateNode(value: unknown): BranchCommitState {
+    if (!isPlainObject(value)) throw invalidResponse();
+    const headOid = value.oid;
+    const tree = value.tree;
+    if (!isPlainObject(tree)) throw invalidResponse();
+    const treeOid = tree.oid;
+    if (
+      typeof headOid !== 'string' ||
+      !SHA_PATTERN.test(headOid) ||
+      typeof treeOid !== 'string' ||
+      !SHA_PATTERN.test(treeOid)
+    ) {
+      throw invalidResponse();
+    }
+    const messageBody = typeof value.messageBody === 'string' ? value.messageBody : '';
+    let parentOid: string | null = null;
+    const parents = value.parents;
+    if (isPlainObject(parents) && Array.isArray(parents.nodes) && parents.nodes.length > 0) {
+      const firstParent = parents.nodes[0];
+      if (
+        isPlainObject(firstParent) &&
+        typeof firstParent.oid === 'string' &&
+        SHA_PATTERN.test(firstParent.oid)
+      ) {
+        parentOid = firstParent.oid;
+      }
+    }
+    return { headOid, treeOid, messageBody, parentOid };
+  }
+
+  async getCommitState(commitOid: string, signal?: AbortSignal): Promise<BranchCommitState> {
+    if (!SHA_PATTERN.test(commitOid)) throw invalidResponse();
+    const query = `query KeystaticBridgeCommitState($owner: String!, $name: String!, $oid: GitObjectID!) {
+  repository(owner: $owner, name: $name) {
+    object(oid: $oid) {
+      oid
+      ... on Commit {
+        oid
+        messageBody
+        tree { oid }
+        parents(first: 1) { nodes { oid } }
+      }
+    }
+  }
+}`;
+    const response = await this.requestRead('POST', `${this.options.apiBaseUrl}/graphql`, {
+      headers: { 'Content-Type': 'application/json' },
+      body: this.graphqlBody(query, {
+        owner: this.options.repository.owner,
+        name: this.options.repository.name,
+        oid: commitOid,
+      }),
+      ...(signal !== undefined ? { signal } : {}),
+    });
+    if (response.status < 200 || response.status >= 300) throw this.mapReadHttpError(response);
+    const body = parseJson(response.text);
+    if (!isPlainObject(body)) throw invalidResponse();
+    const errors = graphQlErrors(body);
+    if (errors !== null) throw mapGraphQLErrors(errors);
+    const data = body.data;
+    if (!isPlainObject(data)) throw invalidResponse();
+    const repository = data.repository;
+    if (repository === null) throw resourceNotFound();
+    if (!isPlainObject(repository)) throw invalidResponse();
+    const object = repository.object;
+    if (object === null || object === undefined) {
+      throw new BridgeError(
+        404,
+        'snapshot_not_found',
+        'The requested snapshot is no longer available.',
+      );
+    }
+    const state = this.parseCommitStateNode(object);
+    if (state.headOid !== commitOid) throw invalidResponse();
+    return state;
   }
 
   async getBranchState(signal?: AbortSignal): Promise<BranchCommitState> {
@@ -595,32 +692,7 @@ export class GitHubTransport {
     if (!isPlainObject(ref)) throw invalidResponse();
     const target = ref.target;
     if (!isPlainObject(target)) throw invalidResponse();
-    const headOid = target.oid;
-    const tree = target.tree;
-    if (!isPlainObject(tree)) throw invalidResponse();
-    const treeOid = tree.oid;
-    if (
-      typeof headOid !== 'string' ||
-      !SHA_PATTERN.test(headOid) ||
-      typeof treeOid !== 'string' ||
-      !SHA_PATTERN.test(treeOid)
-    ) {
-      throw invalidResponse();
-    }
-    const messageBody = typeof target.messageBody === 'string' ? target.messageBody : '';
-    let parentOid: string | null = null;
-    const parents = target.parents;
-    if (isPlainObject(parents) && Array.isArray(parents.nodes) && parents.nodes.length > 0) {
-      const firstParent = parents.nodes[0];
-      if (
-        isPlainObject(firstParent) &&
-        typeof firstParent.oid === 'string' &&
-        SHA_PATTERN.test(firstParent.oid)
-      ) {
-        parentOid = firstParent.oid;
-      }
-    }
-    return { headOid, treeOid, messageBody, parentOid };
+    return this.parseCommitStateNode(target);
   }
 
   async createCommit(input: CommitInput, signal?: AbortSignal): Promise<CommitOutcome> {
@@ -723,7 +795,13 @@ export class GitHubTransport {
       return { status: 'ambiguous' };
     }
     if (errors !== null) {
-      return { status: 'rejected', error: mapGraphQLErrors(errors) };
+      const mapped = mapGraphQLErrors(errors);
+      if (isDeterminateCommitRejection(mapped)) {
+        return { status: 'rejected', error: mapped };
+      }
+      // Ambiguous GraphQL failures (for example INTERNAL) may occur after
+      // GitHub applied the mutation; reconcile instead of claiming rejection.
+      return { status: 'ambiguous' };
     }
     const data = body.data;
     if (!isPlainObject(data)) return { status: 'ambiguous' };

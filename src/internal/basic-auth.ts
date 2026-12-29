@@ -1,7 +1,7 @@
 import { decodeBase64 } from './base64.js';
 import { constantTimeEqualBytes, sha256Bytes, utf8DecodeStrict, utf8Encode } from './crypto.js';
 import { BridgeConfigError } from './errors.js';
-import { jsonResponse } from './http.js';
+import { textResponse } from './http.js';
 import type { AuthProvider, AuthResult } from '../types.js';
 
 export interface BasicAuthOptions {
@@ -123,11 +123,10 @@ export function createBasicAuth(options: BasicAuthOptions): BasicAuth {
     async check(request: Request): Promise<Response | null> {
       const result = await auth.authenticate(request);
       if (result.ok) return null;
-      return jsonResponse(
-        401,
-        { error: { code: 'unauthorized', message: 'Authentication required.' } },
-        { 'WWW-Authenticate': result.wwwAuthenticate ?? wwwAuthenticate },
-      );
+      return textResponse(401, 'Authentication required.', {
+        'WWW-Authenticate': result.wwwAuthenticate ?? wwwAuthenticate,
+        'X-Keystatic-Error': 'unauthorized',
+      });
     },
     protect<Args extends unknown[]>(
       handler: (request: Request, ...args: Args) => Response | Promise<Response>,

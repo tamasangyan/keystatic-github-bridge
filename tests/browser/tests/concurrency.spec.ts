@@ -253,7 +253,7 @@ test.describe('Concurrency safety matrix with unmodified @keystatic/core@0.6.10 
     });
   });
 
-  test('restored draft with an unknown base (new tab/session without sidecar) is blocked without sending an update', async () => {
+  test('restored draft with an unknown base (new tab/session without sidecar) is blocked without sending an update, including after reload', async () => {
     await withBridgeBrowser(async ({ server, browser }) => {
       const context = await newTestContext(browser, server);
       const firstTab = await context.newPage();
@@ -288,12 +288,41 @@ test.describe('Concurrency safety matrix with unmodified @keystatic/core@0.6.10 
       await expectConflictNotice(secondTab, /no recorded base revision/);
       await expect(secondTab.getByLabel('Summary')).toHaveValue('Unknown base draft');
       await expect(secondTab.getByText(/no recorded base revision/)).toBeVisible();
+      const blockedBody = await secondTab.locator('body').innerText();
+      expect(blockedBody).toContain('Conflict:');
+      expect(blockedBody).toContain('Copy your changes');
+      expect(blockedBody).not.toContain('{"error"');
       await secondTab.waitForTimeout(400);
 
       // Client rejected locally: no update request reached the server and no commit occurred.
       expect(updateExchanges(server)).toHaveLength(beforeSaves);
       expect(server.headOid()).toBe(headBefore);
       expect(entrySummary(server)).toBe('Original summary');
+      expect((await readDraftRecord(secondTab, key)) !== null).toBe(true);
+      expect(draftBase(await getClientSnapshot(secondTab), key).unknown).toBe(true);
+
+      // Reloading the same tab alone must keep the unknown draft blocked, not
+      // silently adopt the current tree revision.
+      await secondTab.reload({ waitUntil: 'networkidle' });
+      await secondTab.getByLabel('Summary').waitFor({ state: 'visible' });
+      await secondTab.waitForFunction(() =>
+        Boolean((window as unknown as { __ksbClient?: unknown }).__ksbClient),
+      );
+      await expect(secondTab.getByLabel('Summary')).toHaveValue('Unknown base draft');
+      await secondTab.waitForTimeout(250);
+      const restoredSnapshot = await getClientSnapshot(secondTab);
+      expect(restoredSnapshot.revision).toBeTruthy();
+      expect(draftBase(restoredSnapshot, key)).toMatchObject({
+        revision: null,
+        unknown: true,
+      });
+      await clickUpdate(secondTab);
+      await waitForClientEvent(secondTab, 'update-blocked-unknown-draft-base');
+      await expectConflictNotice(secondTab, /no recorded base revision/);
+      await expect(secondTab.getByLabel('Summary')).toHaveValue('Unknown base draft');
+      await secondTab.waitForTimeout(400);
+      expect(updateExchanges(server)).toHaveLength(beforeSaves);
+      expect(server.headOid()).toBe(headBefore);
       expect((await readDraftRecord(secondTab, key)) !== null).toBe(true);
       expect(draftBase(await getClientSnapshot(secondTab), key).unknown).toBe(true);
       await context.close();
@@ -462,7 +491,11 @@ test.describe('Concurrency safety matrix with unmodified @keystatic/core@0.6.10 
       const beforeSave = updateExchanges(server).length;
       await clickUpdate(page);
       await waitForConflictedSave(page, beforeSave, server);
-      const conflictText = decodeBase64Utf8(latestUpdateExchange(server).responseBodyBase64);
+      const conflictExchange = latestUpdateExchange(server);
+      expect(conflictExchange.responseHeaders['content-type']).toContain('text/plain');
+      const conflictText = decodeBase64Utf8(conflictExchange.responseBodyBase64);
+      expect(conflictText.startsWith('{')).toBe(false);
+      expect(conflictText).not.toContain('{"error"');
       for (const phrase of [
         'Conflict:',
         'changed since this edit began',
@@ -476,6 +509,9 @@ test.describe('Concurrency safety matrix with unmodified @keystatic/core@0.6.10 
         expect(conflictText).toContain(phrase);
       }
       await expect(page.getByLabel('Summary')).toHaveValue('Precious unsaved work');
+      await expect(page.getByText(/Conflict:/).first()).toBeVisible();
+      await expect(page.getByText(/Copy your changes/).first()).toBeVisible();
+      expect(await page.locator('body').innerText()).not.toContain('{"error"');
       await expect(page.getByText('Unsaved', { exact: true })).toBeVisible();
       const snapshot = await getClientSnapshot(page);
       expect(snapshot.revision).toBe(r0Token);

@@ -110,10 +110,18 @@ describe('Next.js adapter createRouteHandlers', () => {
       const blobResponse = await api.GET(
         nextRequest(
           `${ORIGIN}/api/keystatic/blob/${target?.sha}/src/content/posts/hello/extra.mdoc`,
+          { headers: { 'x-keystatic-revision': revision ?? '' } },
         ),
       );
       expect(blobResponse.status).toBe(200);
       expect(await blobResponse.text()).toBe('extra');
+
+      const blobWithoutRevision = await api.GET(
+        nextRequest(
+          `${ORIGIN}/api/keystatic/blob/${target?.sha}/src/content/posts/hello/extra.mdoc`,
+        ),
+      );
+      expect(blobWithoutRevision.status).toBe(428);
 
       // POST /update
       const newDoc = 'next adapter update';
@@ -167,7 +175,8 @@ describe('Next.js adapter createRouteHandlers', () => {
         }),
       );
       expect(insecure.status).toBe(403);
-      expect(await insecure.json()).toMatchObject({ error: { code: 'https_required' } });
+      expect(insecure.headers.get('x-keystatic-error')).toBe('https_required');
+      expect(await insecure.text()).toBe('HTTPS is required.');
     });
   });
 

@@ -208,3 +208,20 @@ export interface TreeEntryLike {
   type: string;
   sha: string;
 }
+
+export interface BridgeErrorResponse {
+  readonly status: number;
+  readonly code: string | null;
+  readonly retryable: boolean;
+  readonly text: string;
+}
+
+/** Reads the plain-text editor error body plus its stable diagnostic headers. */
+export async function readBridgeError(response: Response): Promise<BridgeErrorResponse> {
+  return {
+    status: response.status,
+    code: response.headers.get('x-keystatic-error'),
+    retryable: response.headers.get('x-keystatic-retryable') === 'true',
+    text: await response.text(),
+  };
+}
