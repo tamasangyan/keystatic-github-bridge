@@ -344,7 +344,7 @@ describe('POST /update', () => {
     expect(payload).toMatchObject({
       error: {
         code: 'revision_conflict',
-        message: expect.stringContaining('Reload the editor'),
+        message: expect.stringContaining('Your work was NOT saved'),
       },
     });
     expect(JSON.stringify(payload)).not.toContain('fake-github-token');

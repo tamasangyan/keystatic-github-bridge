@@ -3,6 +3,9 @@ dist/
 coverage/
 .next/
 next-env.d.ts
+tests/browser/dist-ui/
+test-results/
+playwright-report/
 *.tsbuildinfo
 .env
 .env.*

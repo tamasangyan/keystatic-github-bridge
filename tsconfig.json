@@ -25,5 +25,5 @@
     "noEmit": true
   },
   "include": ["src/**/*.ts", "tests/**/*.ts", "vitest.config.ts"],
-  "exclude": ["tests/fixtures/next-app"]
+  "exclude": ["tests/fixtures/next-app", "tests/browser"]
 }

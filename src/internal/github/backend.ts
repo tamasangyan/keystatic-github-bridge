@@ -1,5 +1,6 @@
 import { BridgeError } from '../errors.js';
 import { gitBlobSha } from '../git-object.js';
+import { CONFLICT_MESSAGE } from '../messages.js';
 import { normalizeTreeEntries, type TreeEntry } from '../tree.js';
 import { validatePlanAgainstSnapshot, type UpdatePlan } from '../update.js';
 import { createCredentialTokenResolver } from '../backend.js';
@@ -11,11 +12,7 @@ const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const MAX_CACHED_TREES = 8;
 
 function revisionConflict(): BridgeError {
-  return new BridgeError(
-    409,
-    'revision_conflict',
-    'The branch changed after this edit began, so the save was blocked. Reload the editor before saving again; your changes were not written.',
-  );
+  return new BridgeError(409, 'revision_conflict', CONFLICT_MESSAGE);
 }
 
 function resultTreeUnavailable(): BridgeError {

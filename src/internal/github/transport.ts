@@ -1,6 +1,7 @@
 import { decodeBase64, encodeBase64 } from '../base64.js';
 import { concatBytes } from '../git-object.js';
 import { BridgeError } from '../errors.js';
+import { CONFLICT_MESSAGE } from '../messages.js';
 import type { BridgeLimits, FetchLike, RepositoryCoordinates } from '../../types.js';
 
 type GitHubOperation = 'read' | 'write';
@@ -103,11 +104,7 @@ function mapGraphQLErrors(errors: unknown): BridgeError {
   const message = typeof first.message === 'string' ? first.message : '';
 
   if (type === 'STALE_DATA' || /expected branch to point/i.test(message)) {
-    return new BridgeError(
-      409,
-      'revision_conflict',
-      'The branch changed after this edit began, so the save was blocked. Reload the editor before saving again; your changes were not written.',
-    );
+    return new BridgeError(409, 'revision_conflict', CONFLICT_MESSAGE);
   }
   if (
     type === 'BRANCH_PROTECTION_RULE_VIOLATION' ||

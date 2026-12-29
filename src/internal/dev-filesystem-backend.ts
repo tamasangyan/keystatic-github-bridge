@@ -3,6 +3,7 @@ import { lstat, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from '
 import { dirname, join, sep } from 'node:path';
 import { BridgeConfigError, BridgeError } from './errors.js';
 import { gitBlobSha, gitTreeSha } from './git-object.js';
+import { CONFLICT_MESSAGE } from './messages.js';
 import { randomId } from './crypto.js';
 import { validateSafeRepoPath } from './paths.js';
 import { validatePlanAgainstSnapshot, type UpdatePlan } from './update.js';
@@ -35,11 +36,7 @@ function snapshotChanged(): BridgeError {
 }
 
 function revisionConflict(): BridgeError {
-  return new BridgeError(
-    409,
-    'revision_conflict',
-    'The workspace changed after this edit began, so the save was blocked. Reload the editor before saving again; your changes were not written.',
-  );
+  return new BridgeError(409, 'revision_conflict', CONFLICT_MESSAGE);
 }
 
 function isErrno(error: unknown, code: string): boolean {

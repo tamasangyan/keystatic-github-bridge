@@ -20,7 +20,8 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['text', 'html'],
       include: ['src/**/*.ts'],
-      exclude: ['src/testing.ts'],
+      // src/client.ts is browser-only and is exercised by the Playwright concurrency suite.
+      exclude: ['src/testing.ts', 'src/client.ts'],
       thresholds: {
         statements: 85,
         branches: 80,
