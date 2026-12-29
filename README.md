@@ -5,6 +5,8 @@ A standalone package that lets editors use the existing Keystatic UI with site c
 > **Status: private, unpublished implementation.**
 > `package.json` keeps `"private": true` and `"license": "UNLICENSED"`, and there is no license file; license, npm namespace and the credential strategy are still open owner decisions (#4). No npm publish or release automation is configured.
 
+Installing the package directly from a Git commit runs `prepare` (`npm run build`) to produce `dist` before packaging. Package managers that gate dependency build scripts, such as pnpm 10+, must approve the resolved Git package before installing.
+
 Background and acceptance criteria: [tamasangyan/levine#15](https://github.com/tamasangyan/levine/issues/15).
 
 The editor-only browser concurrency adapter (`/client`) is implemented from the proven Stage 2 concurrency gate, which recorded **PASS without fork** for exactly `@keystatic/core@0.6.10` ([gate report](docs/concurrency-gate.md), [protocol contract](docs/protocol-0.6.10.md)). `/client` productionizes the corrected gate adapter design without depending on the spike code.
