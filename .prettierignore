@@ -1,0 +1,10 @@
+node_modules
+dist
+coverage
+package-lock.json
+tests/fixtures/next-app/.next
+tests/browser/dist-ui
+test-results
+playwright-report
+# PR #19 spike has its own tooling/lockfile and is formatted independently.
+spikes
