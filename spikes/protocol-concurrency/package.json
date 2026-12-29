@@ -1,0 +1,36 @@
+{
+  "name": "keystatic-github-bridge-protocol-concurrency-spike",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Stage 1 protocol feasibility and Stage 2 concurrency safety gate for @keystatic/core@0.6.10",
+  "scripts": {
+    "build:ui": "vite build",
+    "dev": "tsx server/dev.ts",
+    "capture:fixtures": "tsx scripts/capture-protocol-fixtures.ts",
+    "test": "npm run build:ui && playwright test",
+    "test:contract": "npm run build:ui && playwright test tests/contract.spec.ts",
+    "test:protocol": "npm run build:ui && playwright test tests/protocol.spec.ts",
+    "test:concurrency": "npm run build:ui && playwright test tests/concurrency.spec.ts",
+    "typecheck": "tsc --noEmit",
+    "verify": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "@keystar/ui": "0.10.1",
+    "@keystatic/core": "0.6.10",
+    "react": "19.0.0",
+    "react-aria": "3.50.0",
+    "react-dom": "19.0.0",
+    "react-stately": "3.48.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "@types/node": "24.10.1",
+    "@types/react": "19.0.8",
+    "@types/react-dom": "19.0.2",
+    "@vitejs/plugin-react": "6.4.0",
+    "tsx": "4.23.16",
+    "typescript": "5.9.3",
+    "vite": "8.4.6"
+  }
+}
