@@ -1,10 +1,10 @@
 # Security, limits and deployment guide
 
-This document covers the security properties of `keystatic-github-bridge`, its request limits, and the host-level controls deployers must supply.
+This document covers the security properties of `keystatic-github-bridge`, its request limits, browser client behavior, and the host-level controls deployers must supply.
 
 ## Trust boundary
 
-- **Server-side only.** The bridge holds GitHub credentials, repository/branch configuration and the revision signing secret. None of these are sent to browser code. The browser only sees the Keystatic local protocol endpoints and signed revision tokens.
+- **Server-side secrets.** The bridge holds GitHub credentials, repository/branch configuration and the revision signing secret. None of these are sent to browser code. The browser only sees the Keystatic local protocol endpoints, opaque signed revision tokens, and the per-tab draft-base sidecar needed by `/client`.
 - **Server-controlled scope.** Repository, branch, Keystatic schema and trusted origins come only from server configuration. No request parameter, header or body can change them.
 - **Fail closed.** Invalid or incomplete configuration throws `BridgeConfigError` at handler creation. Unexpected internal errors and upstream failures become generic JSON errors; raw upstream messages, tokens and payloads are not returned or logged.
 
@@ -55,17 +55,28 @@ Limits are never unbounded; unknown keys are rejected so a typo cannot silently 
 ### Error response shape
 
 ```json
-{ "error": { "code": "revision_conflict", "message": "…", "retryable": false } }
+{ "error": { "code": "revision_conflict", "message": "...", "retryable": false } }
 ```
 
-`retryable` is present only when true. Messages contain no raw upstream text, request paths chosen by the client, credentials or stack traces. HTTP status codes include 400 (invalid request/JSON/path/revision/update), 401 (authentication), 403 (origin/host/HTTPS/path/permission/branch protection), 404, 405, 408 (cancelled), 409 (revision conflict), 413 (limits), 415 (content type), 428 (missing revision), 502/503/504 (safe upstream/transport failures).
+`retryable` is present only when true. Messages contain no raw upstream text, request paths chosen by the client, credentials or stack traces. HTTP status codes include 400 (invalid request/JSON/path/revision/update), 401 (authentication), 403 (origin/host/HTTPS/path/permission/branch protection), 404, 405, 408 (cancelled), 409 (revision conflict), 413 (limits), 415 (content type), 428 (missing revision), 502/503/504 (safe upstream/transport failures). The browser client's local unknown-draft-base conflict is plain text with status 409 and `x-keystatic-conflict: draft-base-unknown` because unmodified Keystatic displays error bodies as text.
 
 ## Revision and conflict model
 
 - Responses to `/tree`, `/blob` and `/update` carry `X-Keystatic-Revision`: `kgbr1.<base64url payload>.<base64url HMAC-SHA256>`. The payload identifies backend (`github`/`filesystem`), repository, branch and snapshot ID.
-- The signing secret (`revisionSigningSecret`, at least 32 bytes) must be shared by all server instances serving the same deployment. Rotating it invalidates outstanding editor revisions, which then fail closed with 400 `invalid_revision`.
-- Updates require a valid revision and compare it with the current branch head. Any branch head change since the snapshot—including an unrelated file—blocks the write with 409 `revision_conflict`. There is no rebase, force-push or automatic retry.
+- The signing secret (`revisionSigningSecret`, at least 32 bytes) must be shared by all server instances serving the same deployment. Rotating it invalidates outstanding editor revisions, which then fail closed with 400 `invalid_revision`; the editor must reload and reapply work.
+- Updates require a valid revision and compare it with the current branch head. Any branch head change since the snapshot, including an unrelated file, blocks the write with 409 `revision_conflict`. There is no rebase, force-push or automatic retry.
 - Ambiguous GitHub mutations are reconciled via branch head state and the per-commit request marker before returning; a second commit is never issued.
+
+## Browser client (`/client`)
+
+`keystatic-github-bridge/client` is an editor-only browser module implementing the approved per-tab revision policy for unmodified `@keystatic/core@0.6.10`:
+
+- **No server secrets or GitHub credentials.** The browser holds only opaque signed revision tokens in page memory and, per tab, a draft-base sidecar in `sessionStorage` (`keystatic-github-bridge:draft-base:<encoded draft key>`) containing an opaque revision token and a Keystatic tree-key marker. Nothing is written to cookies or cross-tab `localStorage`.
+- **Per-tab isolation.** Two tabs in one session, or two browser contexts, maintain independent in-memory revisions and independent `sessionStorage`. IndexedDB drafts are shared by the origin, so a draft created in one tab and restored in a new tab/session has no sidecar there and is treated as an unknown base.
+- **Draft restore safety.** The adapter intercepts IndexedDB `keystatic/items` reads/writes/deletes. Keystatic 0.6.10 spuriously deletes and rewrites restored drafts on mount; the adapter preserves the original draft-base sidecar across those operations and never re-binds a restored draft to the tab's newer revision.
+- **Conflict handling.** Unknown-base restored drafts are blocked locally with a 409 response before any `/update` request; mismatched known-base drafts send their original revision and are rejected by the server with 409. Failed requests preserve the in-memory revision, sidecar, editor input and IndexedDB draft; no retry, rebase or refresh occurs.
+- **Version pin.** The adapter is tightly coupled to `@keystatic/core@0.6.10` local-mode routes, `/api/keystatic/*` endpoints, IndexedDB schema and mount behavior. It is not a stable Keystatic protocol guarantee and must be re-validated for every Keystatic version change.
+- **XSS assumption.** Like any browser-side integration, script injection in the editor origin can act as the editor. Keep content security headers, dependency hygiene and output escaping in the host application; the bridge cannot protect against a compromised same-origin script.
 
 ## Development exception and filesystem mode
 
@@ -96,7 +107,8 @@ The library deliberately does **not** implement a built-in rate limiter. Serverl
 
 ## Known limitations
 
-- Only `@keystatic/core@0.6.10`'s local-editor protocol is targeted. Other Keystatic versions or storage modes are not supported.
+- Only `@keystatic/core@0.6.10`'s local-editor protocol and browser adapter internals are targeted. Other Keystatic versions or storage modes are not supported.
 - The Next.js adapter requires the Node.js runtime; Edge runtime is not supported because configuration and the development filesystem backend use Node APIs. Basic Auth from `/auth` itself uses only Web Crypto/Web APIs and is suitable for Edge middleware.
-- `/client` and per-tab signed revision binding are pending the #3 concurrency gate and #11.
-- No GitHub App vs. PAT decision is made here, no runnable example or portability matrix is included yet, and publication is blocked on open owner decisions.
+- Restored drafts with unknown or mismatched bases are conservatively blocked; there is no automatic merge or rebase. Recovery is copy changes, discard/reset the draft, reload, then reapply. A plain reload after a conflict restores the same blocked draft.
+- Unmodified Keystatic 0.6.10 cannot represent media paths containing `#`, `?` or `%` in its blob URL template; the bridge rejects such paths instead of guessing.
+- No GitHub App vs. PAT decision is made here (#4), no runnable example or portability matrix is included yet (#12+), and the package remains private/UNLICENSED with no npm publication.

@@ -2,10 +2,12 @@
 
 A standalone package that lets editors use the existing Keystatic UI with site credentials, without GitHub accounts or repository access. Each site supplies its own Keystatic schema/config, authentication settings, repository and target branch. A save creates a single Git commit that the site's deployment pipeline can pick up.
 
-> **Status: private, unpublished implementation of the core package.**
-> `package.json` keeps `"private": true` and `"license": "UNLICENSED"`, and there is no license file; license, npm namespace and the credential strategy are still open owner decisions (#4). No npm publish or release automation is configured. The `/client` export is intentionally not shipped yet: it depends on the Stage 2 concurrency gate (#3) and issue #11.
+> **Status: private, unpublished implementation.**
+> `package.json` keeps `"private": true` and `"license": "UNLICENSED"`, and there is no license file; license, npm namespace and the credential strategy are still open owner decisions (#4). No npm publish or release automation is configured, and PR #20 is not merged.
 
 Background and acceptance criteria: [tamasangyan/levine#15](https://github.com/tamasangyan/levine/issues/15).
+
+The editor-only browser concurrency adapter (`/client`) is implemented from the proven Stage 2 concurrency gate, which recorded **PASS without fork** for exactly `@keystatic/core@0.6.10` in PR #19 / branch `feat/protocol-concurrency-gate` ([gate report](https://github.com/tamasangyan/keystatic-github-bridge/blob/feat/protocol-concurrency-gate/docs/concurrency-gate.md)). The gate branch is not merged here; `/client` productionizes its design without depending on the spike code.
 
 ## Exports
 
@@ -14,10 +16,10 @@ Background and acceptance criteria: [tamasangyan/levine#15](https://github.com/t
 | `keystatic-github-bridge`         | Framework-independent `createBridge(config)` returning a standard Fetch handler `(Request) => Promise<Response>` |
 | `keystatic-github-bridge/next`    | `createRouteHandlers(config)` for the Next.js App Router (Node runtime)                                          |
 | `keystatic-github-bridge/auth`    | `createBasicAuth()` for editor and API protection (also usable from Edge middleware)                             |
+| `keystatic-github-bridge/client`  | Editor-only browser concurrency adapter: `installKeystaticBridgeClient()`                                        |
 | `keystatic-github-bridge/testing` | `createFakeCredentialProvider()` for tests                                                                       |
-| `keystatic-github-bridge/client`  | Not exported yet; blocked by the #3 concurrency gate and #11                                                     |
 
-The package is ESM-only and targets Node `>=20.9.0`. `next` is an optional peer dependency; the core has zero runtime dependencies.
+The package is ESM-only and targets Node `>=20.9.0` on the server. `next` is an optional peer dependency; the core has zero runtime dependencies.
 
 ## Quick start (core)
 
@@ -127,7 +129,7 @@ The local-editor protocol is a version-specific compatibility layer and is kept 
 
 ### Snapshot revisions
 
-Every successful read and write response (`/tree`, `/blob`, `/update`) carries a signed `X-Keystatic-Revision` header. The token is an HMAC-SHA256-signed, URL-safe value bound to the backend kind, repository, branch and snapshot ID (commit OID for GitHub, root tree SHA for filesystem mode). It contains no credentials. `/client` (#11) is expected to bind per-tab signed revisions and send the header on writes.
+Every successful read and write response (`/tree`, `/blob`, `/update`) carries a signed `X-Keystatic-Revision` header. The token is an HMAC-SHA256-signed, URL-safe value bound to the backend kind, repository, branch and snapshot ID (commit OID for GitHub, root tree SHA for filesystem mode). It contains no credentials. The `/client` adapter binds per-tab signed revisions and sends the header on blob and update requests.
 
 ### `GET /tree`
 
@@ -156,7 +158,7 @@ Requires `Content-Type: application/json`, an authenticated request with trusted
 
 - Every addition, deletion and base-64 payload is validated before any commit; duplicates, add+delete on the same path, ancestor/descendant conflicts, out-of-scope or unsafe paths, missing deletions and structural conflicts with the base snapshot are rejected.
 - A rename is an addition and deletion in the same atomic commit.
-- Missing revisions return 428 `revision_required`; malformed/tampered/mismatched revisions return 400 `invalid_revision`; stale revisions (branch moved, including unrelated pushes) return 409 `revision_conflict` without committing, retrying or force-pushing.
+- Missing revisions return 428 `revision_required`; malformed/tampered/mismatched revisions return 400 `invalid_revision`; stale revisions (branch moved, including unrelated pushes) return 409 `revision_conflict` without committing, retrying or force-pushing. The conflict message tells the editor the work was not saved and remains in the editor, with copy/discard/reload/reapply guidance.
 - A successful update returns the resulting filtered tree array (as `/tree` would) plus a new `X-Keystatic-Revision` header.
 
 ### GitHub transport behavior
@@ -166,6 +168,34 @@ Each update checks the branch head, validates against the base snapshot and perf
 - There is no force-push path and no automatic retry on conflict.
 - If a mutation times out, fails over the network, returns HTTP 5xx or returns a malformed/missing commit response, the transport reconciles by reading the branch head before doing anything else. If the head is still the base commit, the update is reported as not applied and retryable (503 `commit_not_applied`). If the head advanced to the commit carrying the matching request marker and parent, that commit landed and its resulting tree is returned. If another commit moved the branch, the result is 409 `revision_conflict`; if reconciliation itself fails, 503 `commit_outcome_unknown` is returned without a second commit.
 - Permission failures, branch protection, rate limits, missing resources, timeouts, malformed responses and oversized payloads map to safe, actionable errors. Raw GitHub messages, tokens and payloads are never returned or logged.
+
+## Editor concurrency adapter (`/client`)
+
+`keystatic-github-bridge/client` productionizes the editor-only adapter proven by the Stage 2 gate. It targets exactly `@keystatic/core@0.6.10` and must be installed in the browser before the Keystatic UI renders:
+
+```ts
+import { installKeystaticBridgeClient } from 'keystatic-github-bridge/client';
+
+// Run in browser entry code before mounting/rendering unmodified Keystatic:
+const client = await installKeystaticBridgeClient();
+// Optional app-owned handle for diagnostics in tests or tooling:
+// window.__editorClient = client;
+```
+
+Options: `basePath` (default `/api/keystatic`, the fixed local-mode path in Keystatic 0.6.10), `revisionHeader` (default `x-keystatic-revision`), and `onEvent` (bounded diagnostic observer; event payloads never contain draft contents or secrets). The returned handle exposes `ready`, `getRevision()`, `getDraftBase(draftKey)`, `listDraftBases()`, `getEvents()`, and `dispose()`; these are read-only diagnostics except `dispose`, which restores the patched browser primitives.
+
+How it works (no Keystatic fork or patch):
+
+- **Per-tab signed revision:** `fetch` interception binds this tab's in-memory revision from `GET /tree`, attaches it to `GET /blob/...` (snapshot-pinned reads) and `POST /update`, adopts the new revision after a successful update, and clears/binds fail-closed when a response lacks a token. The current revision is never stored in cookies or cross-tab storage, so separate tabs in one session keep independent revisions.
+- **Per-tab draft-base sidecar:** IndexedDB `get`/`put`/`delete` interception on Keystatic's `keystatic/items` draft store records which signed revision a fresh draft began from in `sessionStorage` (`keystatic-github-bridge:draft-base:<encoded draft key>`), keyed from the 0.6.10 `/keystatic/...` routes. Keystatic 0.6.10 spuriously deletes a restored draft on mount and rewrites it with the current tree's `beforeTreeKey`; preserving the sidecar across that delete/rewrite keeps a restored draft bound to its original base.
+- **Restored drafts:** a draft restored in the same tab keeps its original base revision even if the tab has loaded a newer `/tree`. A draft restored in a new tab/session has no sidecar and is marked `unknown`.
+- **Conflict behavior:** unknown-base drafts are blocked locally with a 409 plain-text conflict response (`x-keystatic-conflict: draft-base-unknown`) before any `/update` request is sent. Known-base drafts always send their original revision even if it differs from the tab's newer revision, so the server rejects stale/mismatched bases with 409. Failed updates never retry, rebase or replace the revision; the editor's Notice shows the actionable message and Keystatic preserves the unsaved input and IndexedDB draft. On success the new revision is bound and the saved draft's sidecar is cleared.
+- **Recovery UX:** after a conflict, a plain reload restores the same draft and remains blocked. Follow the message: copy needed changes, discard/reset the draft (e.g. "Reset changes"), reload the editor, then reapply as a fresh edit at the current revision.
+- **No credentials:** browser code never receives GitHub tokens or the revision signing secret. The only revision material held by the browser is the opaque signed token (in memory and, per tab, in sessionStorage for draft bases).
+
+Compatibility is pinned to `@keystatic/core@0.6.10`: the adapter depends on its unencoded `/api/keystatic/*` endpoints, hard-coded `/keystatic` routes, IndexedDB database/store/key shapes, and mount-time draft delete/rewrite behavior. Any Keystatic upgrade must re-run the full browser matrix and protocol contract tests. Media filenames containing `#`, `?` or `%` remain unrepresentable by the unmodified 0.6.10 blob URL builder; the bridge validates/rejects unsafe paths instead of guessing.
+
+The browser concurrency suite (`tests/browser`) drives the unmodified `@keystatic/core@0.6.10` UI in headless Chromium through the real package `/client` adapter and real `createBridge` handler backed by an in-memory fake GitHub transport. It covers two separate editors, two tabs in one session, restored drafts with unknown and mismatched bases, concurrent saves racing, delayed stale `/tree` and `/blob` responses, reload cache freshness, back/forward SPA navigation, unrelated branch pushes before save/delete/singleton update, unsaved work/draft preservation and no-retry behavior, plus positive controls (current-revision delete, known-base restore save, discard/reload recovery).
 
 ## Authentication and request security
 
@@ -203,9 +233,9 @@ Editor protection:
 
 - Use `handlers.protectEditor(handler)` / `handlers.authorizeEditor(request)` for editor route handlers; these enforce authentication plus the same origin/HTTPS/host boundary.
 - For a Keystatic page route, protect it in `middleware.ts` using `createBasicAuth().check(request)` from `keystatic-github-bridge/auth`, or wrap the page in a route handler guarded by `protectEditor`. `/auth` uses only Web Crypto/Web APIs so it can run in middleware, while `/next` itself is Node-only.
-- Keystatic editor pages should use `storage: { kind: 'local' }`; the UI then calls the bridge's `/tree`, `/blob` and `/update` endpoints.
+- Keystatic editor pages should use `storage: { kind: 'local' }` and the client must call `installKeystaticBridgeClient()` before rendering `<Keystatic>` so the adapter can bind revisions and intercept drafts.
 
-The repository contains a minimal Next.js fixture (`tests/fixtures/next-app`). Vitest route-handler tests exercise it with real `NextRequest` objects, and `npm run test:next` (after `npm run build`) verifies a real `next build` against the built package.
+The repository contains a minimal Next.js fixture (`tests/fixtures/next-app`). Vitest route-handler tests exercise it with real `NextRequest` objects, and `npm run test:next` verifies a real `next build` against the built package.
 
 ## Development commands
 
@@ -213,21 +243,24 @@ Use npm consistently:
 
 ```sh
 npm ci
-npm run typecheck
+npm run typecheck         # core/Node/test sources
+npm run typecheck:browser # browser fixture/server/spec sources (after build)
 npm run lint
 npm run format:check
-npm run test        # or npm run test:coverage
+npm run test              # or npm run test:coverage
 npm run build
-npm run test:next   # after build; builds the minimal Next.js fixture
-npm run check       # typecheck + lint + format check + tests + build
+npm run test:next         # builds the minimal Next.js fixture (needs dist)
+npm run test:browser      # builds, typechecks browser tests, runs Playwright Chromium matrix
+npm run check             # typecheck + lint + format check + tests + build
 ```
 
-CI (`.github/workflows/ci.yml`) runs install, typecheck, lint, format check, tests with coverage thresholds, and build on Node 20/22/24, plus the Next.js fixture build on Node 22. There is no publish/release workflow or registry credential configuration.
+Browser tests require Chromium for Playwright; install it once with `npx playwright install chromium` (CI uses `npx playwright install --with-deps chromium` in a dedicated job). No secrets, registry credentials, or live GitHub writes are used.
+
+CI (`.github/workflows/ci.yml`) runs install, typecheck, lint, format check, tests with coverage thresholds, and build on Node 20/22/24 plus the Next.js fixture build on Node 22, and a separate `browser-concurrency` job that installs Chromium and runs `npm run test:browser`. There is no publish/release workflow or registry credential configuration.
 
 ## Pending work and open decisions
 
-- **#3/#11:** The editor-only browser revision adapter (`/client`) and per-tab revision binding are not implemented; the signed revision header and `/blob` revision support are the seam for it. Publication remains gated on proving the concurrency policy without a Keystatic fork.
-- **#4 (open):** GitHub App-only vs. fine-grained PAT, npm namespace/name, and license choice. The package stays private and `UNLICENSED`; no license file is present.
-- **#12+:** Runnable examples, portability checks against a second schema, compatibility matrix, release documentation, and publication are out of scope for this branch.
-- Concrete PAT adapter: intentionally not added until #4 is decided.
-- Automated browser-level testing against the real Keystatic UI is being handled by the protocol/concurrency workstreams; this branch tests the exact protocol shapes observed from the published `@keystatic/core@0.6.10` package.
+- **#4 (open):** GitHub App-only vs. fine-grained PAT, npm namespace/name, and license choice. The package stays private and `UNLICENSED`; no license file is present, and no concrete PAT adapter was added.
+- **#12+:** Runnable examples, portability checks against a second schema, compatibility matrix, release documentation, and publication are out of scope for this branch. The package has not been published and PR #20 is not merged.
+- **Version widening:** Only `@keystatic/core@0.6.10` is supported. Any upgrade must re-run the browser concurrency matrix and protocol checks; the adapter is intentionally version-coupled and is not a stable Keystatic protocol guarantee.
+- The Stage 2 gate report and protocol contract live on PR #19 / `feat/protocol-concurrency-gate`; they are referenced here and not copied or merged into this branch.
