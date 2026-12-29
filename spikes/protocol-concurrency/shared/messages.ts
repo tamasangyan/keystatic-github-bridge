@@ -5,11 +5,11 @@ export const MESSAGES = {
   notFound: 'Not Found',
   payloadTooLarge: 'Payload too large',
   missingRevisionUpdate:
-    'Revision required: this save did not include a repository revision, so it was rejected to avoid overwriting newer work. Your work is still in the editor. Reload the page and reapply your changes.',
+    'Revision required: this save did not include a repository revision, so it was rejected to avoid overwriting newer work. Your work is still in the editor. Copy your changes if needed, discard the draft, reload the page to load the latest content, then reapply them.',
   invalidRevisionUpdate:
-    'Conflict: this save carried an invalid repository revision and was rejected to avoid overwriting newer work. Your work is still in the editor. Reload the page and reapply your changes.',
+    'Conflict: this save carried an invalid repository revision and was rejected to avoid overwriting newer work. Your work is still in the editor. Copy your changes if needed, discard the draft, reload the page to load the latest content, then reapply them.',
   malformedRevisionUpdate:
-    'Conflict: this save carried a malformed repository revision and was rejected to avoid overwriting newer work. Your work is still in the editor. Reload the page and reapply your changes.',
+    'Conflict: this save carried a malformed repository revision and was rejected to avoid overwriting newer work. Your work is still in the editor. Copy your changes if needed, discard the draft, reload the page to load the latest content, then reapply them.',
   missingRevisionBlob:
     'Revision required: blob requests must include the x-keystatic-revision header obtained from GET /tree.',
   invalidRevisionBlob:

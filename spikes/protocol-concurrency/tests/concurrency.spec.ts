@@ -30,12 +30,16 @@ async function withGuardedBrowser<T>(
   fn: (args: { server: TestServer; browser: Browser }) => Promise<T>
 ): Promise<T> {
   const server = await startGuardedServer();
-  const browser = await chromium.launch({ headless: true });
+  let browser: Browser | null = null;
   try {
+    browser = await chromium.launch({ headless: true });
     return await fn({ server, browser });
   } finally {
-    await browser.close();
-    await server.close();
+    try {
+      if (browser) await browser.close();
+    } finally {
+      await server.close();
+    }
   }
 }
 
@@ -172,6 +176,216 @@ test.describe('Stage 2 concurrency safety gate with unmodified @keystatic/core@0
     });
   });
 
+  test('cross-tab shared draft replacement: reloading the tab with a newer sidecar blocks the stale draft instead of overwriting R1', async () => {
+    await withGuardedBrowser(async ({ server, browser }) => {
+      const context = await browser.newContext();
+      const tabA = await context.newPage();
+      const tabB = await context.newPage();
+      await openEntry(tabA, server);
+      await openEntry(tabB, server);
+      const key = collectionDraftKey('hello-world');
+      const treeTokens = server.httpLog
+        .filter((exchange) => exchange.path === '/api/keystatic/tree')
+        .map((exchange) => exchange.responseHeaders['x-keystatic-revision']);
+      expect(treeTokens).toHaveLength(2);
+      const r0Token = treeTokens[0];
+      expect(r0Token).toBeTruthy();
+      expect(treeTokens[1]).toBe(r0Token);
+
+      // A saves successfully, moving the branch to R1.
+      await tabA.getByLabel('Summary').fill('A saved at R1');
+      await waitForDraftSidecar(tabA, key);
+      await clickUpdate(tabA);
+      await waitUntil(() => updateExchanges(server).length === 1);
+      await waitForAdapterEvent(tabA, 'update-committed');
+      await waitForUnsavedBadgeGone(tabA);
+      await waitUntil(async () => (await readDraftRecord(tabA, key)) === null, {
+        message: 'A success did not clear the shared IndexedDB draft',
+      });
+      const headR1 = server.repo.headOid();
+      expect(entrySummary(server.repo.head())).toBe('A saved at R1');
+      const revisionA = (await getAdapterSnapshot(tabA)).revision;
+      expect(revisionA).toBeTruthy();
+      expect(revisionA).not.toBe(r0Token);
+
+      // A types a fresh unsaved draft at R1 (shared record + A's R1 sidecar).
+      await tabA.getByLabel('Summary').fill('A fresh unsaved draft at R1');
+      await waitUntil(
+        async () => {
+          const snapshot = await getAdapterSnapshot(tabA);
+          const sidecar = snapshot.draftBases[JSON.stringify(key)];
+          return Boolean(sidecar && sidecar.revision === revisionA && sidecar.revision !== r0Token);
+        },
+        { message: 'A fresh draft sidecar did not bind to R1' }
+      );
+      const freshDraftA = await waitForDraftRecord(tabA, key);
+      expect(JSON.stringify(freshDraftA.files)).toContain('A fresh unsaved draft at R1');
+
+      // B types an R0-based draft last, replacing the shared IndexedDB record.
+      await tabB.getByLabel('Summary').fill('B stale R0 draft');
+      const sidecarB = await waitForDraftSidecar(tabB, key);
+      expect(sidecarB.revision).toBe(r0Token);
+      const staleDraftB = await waitForDraftRecord(tabB, key);
+      expect(JSON.stringify(staleDraftB.files)).toContain('B stale R0 draft');
+
+      // Reload A: its sessionStorage still has the R1 sidecar from the fresh
+      // draft, but the shared record now belongs to B's R0 draft instance. The
+      // instance identity mismatch must block the save.
+      await tabA.reload({ waitUntil: 'networkidle' });
+      await tabA.getByLabel('Summary').waitFor({ state: 'visible' });
+      await tabA.waitForFunction(() =>
+        Boolean((window as unknown as { __ksbAdapter?: unknown }).__ksbAdapter)
+      );
+      await expect(tabA.getByLabel('Summary')).toHaveValue('B stale R0 draft');
+      await waitForAdapterEvent(tabA, 'draft-scan-identity-mismatch');
+      const snapshotAfterReload = await getAdapterSnapshot(tabA);
+      expect(snapshotAfterReload.revision).toBe(revisionA);
+      expect(snapshotAfterReload.draftBases[JSON.stringify(key)]).toMatchObject({
+        revision: null,
+        unknown: true,
+      });
+
+      const beforeSave = updateExchanges(server).length;
+      await clickUpdate(tabA);
+      await waitForAdapterEvent(tabA, 'update-blocked-unknown-draft-base');
+      await expectConflictNotice(tabA, /no recorded base revision/);
+      await expect(tabA.getByLabel('Summary')).toHaveValue('B stale R0 draft');
+      await tabA.waitForTimeout(400);
+      expect(updateExchanges(server)).toHaveLength(beforeSave);
+      expect(server.repo.headOid()).toBe(headR1);
+      expect(entrySummary(server.repo.head())).toBe('A saved at R1');
+      const draftAfterConflict = await readDraftRecord(tabA, key);
+      expect(draftAfterConflict).not.toBeNull();
+      expect(JSON.stringify(draftAfterConflict!.files)).toContain('B stale R0 draft');
+      await context.close();
+    });
+  });
+
+  test('cross-tab sidecar provenance: an R1 sidecar does not authorize an R0 draft record written by another tab', async () => {
+    await withGuardedBrowser(async ({ server, browser }) => {
+      const context = await browser.newContext();
+      const tabA = await context.newPage();
+      const tabB = await context.newPage();
+      await openEntry(tabA, server);
+      const key = collectionDraftKey('hello-world');
+      const r0Token = (await getAdapterSnapshot(tabA)).revision;
+      expect(r0Token).toBeTruthy();
+      const headR1 = pushUnrelatedChange(server, 'Unrelated push before second tab loads.\n');
+
+      // Tab B loads R1 and writes an R1-bound draft.
+      await openEntry(tabB, server);
+      const r1Token = (await getAdapterSnapshot(tabB)).revision;
+      expect(r1Token).toBeTruthy();
+      expect(r1Token).not.toBe(r0Token);
+      await tabB.getByLabel('Summary').fill('B R1 draft');
+      await waitForDraftSidecar(tabB, key);
+      await waitUntil(
+        async () => {
+          const snapshot = await getAdapterSnapshot(tabB);
+          return snapshot.draftBases[JSON.stringify(key)].revision === r1Token;
+        },
+        { message: 'B sidecar did not bind to R1' }
+      );
+      const draftB = await waitForDraftRecord(tabB, key);
+      expect(JSON.stringify(draftB.files)).toContain('B R1 draft');
+
+      // Tab A (still at R0) writes its draft last, replacing the shared record
+      // while B's per-tab sidecar still claims R1.
+      await tabA.getByLabel('Summary').fill('A R0 draft replaces shared record');
+      await waitForDraftSidecar(tabA, key);
+      const draftA = await waitForDraftRecord(tabA, key);
+      expect(JSON.stringify(draftA.files)).toContain('A R0 draft replaces shared record');
+
+      await tabB.reload({ waitUntil: 'networkidle' });
+      await tabB.getByLabel('Summary').waitFor({ state: 'visible' });
+      await tabB.waitForFunction(() =>
+        Boolean((window as unknown as { __ksbAdapter?: unknown }).__ksbAdapter)
+      );
+      await expect(tabB.getByLabel('Summary')).toHaveValue('A R0 draft replaces shared record');
+      await waitForAdapterEvent(tabB, 'draft-scan-identity-mismatch');
+      const snapshot = await getAdapterSnapshot(tabB);
+      expect(snapshot.revision).toBe(r1Token);
+      expect(snapshot.draftBases[JSON.stringify(key)]).toMatchObject({
+        revision: null,
+        unknown: true,
+      });
+
+      const beforeSave = updateExchanges(server).length;
+      await clickUpdate(tabB);
+      await waitForAdapterEvent(tabB, 'update-blocked-unknown-draft-base');
+      await expectConflictNotice(tabB, /no recorded base revision/);
+      await tabB.waitForTimeout(400);
+      expect(updateExchanges(server)).toHaveLength(beforeSave);
+      expect(server.repo.headOid()).toBe(headR1);
+      expect(entrySummary(server.repo.head())).toBe('Original summary');
+      await context.close();
+    });
+  });
+
+  test('a 409 conflict restores the losing tab draft so a reload keeps its content', async () => {
+    await withGuardedBrowser(async ({ server, browser }) => {
+      const context = await browser.newContext();
+      const tabA = await context.newPage();
+      const tabB = await context.newPage();
+      await openEntry(tabA, server);
+      await openEntry(tabB, server);
+      const key = collectionDraftKey('hello-world');
+      const r0Token = (await getAdapterSnapshot(tabA)).revision;
+      expect(r0Token).toBeTruthy();
+
+      await tabA.getByLabel('Summary').fill('Tab A wins');
+      await waitForDraftSidecar(tabA, key);
+      await tabB.getByLabel('Summary').fill('Tab B must survive 409');
+      await waitForDraftSidecar(tabB, key);
+
+      await clickUpdate(tabA);
+      await waitUntil(() => updateExchanges(server).length === 1);
+      await waitForAdapterEvent(tabA, 'update-committed');
+      await waitForUnsavedBadgeGone(tabA);
+      const headAfterA = server.repo.headOid();
+      expect(entrySummary(server.repo.head())).toBe('Tab A wins');
+      // A's success normally clears the shared draft record.
+      await waitUntil(async () => (await readDraftRecord(tabA, key)) === null, {
+        message: 'winner save did not clear the shared draft',
+      });
+
+      const beforeB = updateExchanges(server).length;
+      await clickUpdate(tabB);
+      await waitForConflictedSave(tabB, beforeB, server);
+      const conflict = latestUpdateExchange(server);
+      expect(conflict.status).toBe(409);
+      expect(conflict.requestHeaders['x-keystatic-revision']).toBe(r0Token);
+      await expect(tabB.getByLabel('Summary')).toHaveValue('Tab B must survive 409');
+      await expect(tabB.getByText('Unsaved', { exact: true })).toBeVisible();
+      const draftAfterConflict = await readDraftRecord(tabB, key);
+      expect(draftAfterConflict).not.toBeNull();
+      expect(JSON.stringify(draftAfterConflict!.files)).toContain('Tab B must survive 409');
+      expect(server.repo.headOid()).toBe(headAfterA);
+
+      // Reloading the losing tab must show its recovered draft contents, not
+      // lose them because the winner deleted the shared IndexedDB record.
+      await tabB.reload({ waitUntil: 'networkidle' });
+      await tabB.getByLabel('Summary').waitFor({ state: 'visible' });
+      await tabB.waitForFunction(() =>
+        Boolean((window as unknown as { __ksbAdapter?: unknown }).__ksbAdapter)
+      );
+      await expect(tabB.getByLabel('Summary')).toHaveValue('Tab B must survive 409');
+      const draftAfterReload = await readDraftRecord(tabB, key);
+      expect(draftAfterReload).not.toBeNull();
+      expect(JSON.stringify(draftAfterReload!.files)).toContain('Tab B must survive 409');
+      const snapshotAfterReload = await getAdapterSnapshot(tabB);
+      expect(snapshotAfterReload.draftBases[JSON.stringify(key)].revision).toBe(r0Token);
+
+      const beforeRetry = updateExchanges(server).length;
+      await clickUpdate(tabB);
+      await waitForConflictedSave(tabB, beforeRetry, server);
+      expect(latestUpdateExchange(server).status).toBe(409);
+      expect(server.repo.headOid()).toBe(headAfterA);
+      expect(entrySummary(server.repo.head())).toBe('Tab A wins');
+      await context.close();
+    });
+  });
+
   test('restored draft with a mismatched base is blocked and sends its original revision, never the newer tab revision', async () => {
     await withGuardedBrowser(async ({ server, browser }) => {
       const context = await browser.newContext();
@@ -196,7 +410,8 @@ test.describe('Stage 2 concurrency safety gate with unmodified @keystatic/core@0
       await page.getByLabel('Summary').waitFor({ state: 'visible' });
       await page.waitForFunction(() => Boolean((window as unknown as { __ksbAdapter?: unknown }).__ksbAdapter));
       await expect(page.getByLabel('Summary')).toHaveValue('Draft from R0');
-      await page.waitForTimeout(250);
+      await waitForAdapterEvent(page, 'draft-delete-observed-preserved-base');
+      await waitForAdapterEvent(page, 'draft-put-kept-original-base');
 
       const snapshotAfterRestore = await getAdapterSnapshot(page);
       const r1Token = snapshotAfterRestore.revision;
@@ -207,16 +422,16 @@ test.describe('Stage 2 concurrency safety gate with unmodified @keystatic/core@0
         revision: r0Token,
         unknown: false,
       });
-      expect(
-        snapshotAfterRestore.events.some((event) => event.kind === 'draft-delete-observed-preserved-base')
-      ).toBe(true);
-      expect(
-        snapshotAfterRestore.events.some((event) => event.kind === 'draft-put-kept-original-base')
-      ).toBe(true);
 
       // Further edits to the restored draft must still use R0, not silently rebase to R1.
       await page.getByLabel('Summary').fill('Draft from R0 edited');
-      await page.waitForTimeout(200);
+      await waitUntil(
+        async () => {
+          const record = await readDraftRecord(page, key);
+          return record !== null && JSON.stringify(record.files).includes('Draft from R0 edited');
+        },
+        { message: 'restored draft edit was not written to IndexedDB' }
+      );
       expect((await getAdapterSnapshot(page)).draftBases[JSON.stringify(key)].revision).toBe(r0Token);
       const beforeSave = updateExchanges(server).length;
       await clickUpdate(page);
@@ -283,6 +498,65 @@ test.describe('Stage 2 concurrency safety gate with unmodified @keystatic/core@0
       expect(entrySummary(server.repo.head())).toBe('Original summary');
       expect((await readDraftRecord(secondTab, key)) !== null).toBe(true);
       expect((await getAdapterSnapshot(secondTab)).draftBases[JSON.stringify(key)].unknown).toBe(true);
+      await context.close();
+    });
+  });
+
+  test('restored R0 draft with sessionStorage unavailable fails closed after an unrelated R1 push', async () => {
+    await withGuardedBrowser(async ({ server, browser }) => {
+      const context = await browser.newContext();
+      await context.addInitScript(() => {
+        Object.defineProperty(window, 'sessionStorage', {
+          configurable: true,
+          get() {
+            throw new DOMException('sessionStorage disabled for this test', 'SecurityError');
+          },
+        });
+      });
+      const page = await context.newPage();
+      await openEntry(page, server);
+      const key = collectionDraftKey('hello-world');
+      const r0Token = (await getAdapterSnapshot(page)).revision;
+      expect(r0Token).toBeTruthy();
+      await page.getByLabel('Summary').fill('Draft R0 without sessionStorage');
+      await waitForDraftSidecar(page, key);
+      const draftR0 = await waitForDraftRecord(page, key);
+      expect(JSON.stringify(draftR0.files)).toContain('Draft R0 without sessionStorage');
+      expect((await getAdapterSnapshot(page)).draftBases[JSON.stringify(key)]).toMatchObject({
+        revision: r0Token,
+        unknown: false,
+      });
+
+      const r1Head = pushUnrelatedChange(server, 'Unrelated push while storage is unavailable.\n');
+      await page.reload({ waitUntil: 'networkidle' });
+      await page.getByLabel('Summary').waitFor({ state: 'visible' });
+      await page.waitForFunction(() =>
+        Boolean((window as unknown as { __ksbAdapter?: unknown }).__ksbAdapter)
+      );
+      await expect(page.getByLabel('Summary')).toHaveValue('Draft R0 without sessionStorage');
+      const snapshotAfterReload = await getAdapterSnapshot(page);
+      expect(snapshotAfterReload.revision).toBeTruthy();
+      expect(snapshotAfterReload.revision).not.toBe(r0Token);
+      expect(snapshotAfterReload.draftBases[JSON.stringify(key)]).toMatchObject({
+        revision: null,
+        unknown: true,
+      });
+      expect(
+        snapshotAfterReload.events.some((event) => event.kind === 'sidecar-storage-error')
+      ).toBe(true);
+
+      const beforeSave = updateExchanges(server).length;
+      await clickUpdate(page);
+      await waitForAdapterEvent(page, 'update-blocked-unknown-draft-base');
+      await expectConflictNotice(page, /no recorded base revision/);
+      await expect(page.getByLabel('Summary')).toHaveValue('Draft R0 without sessionStorage');
+      await page.waitForTimeout(400);
+      expect(updateExchanges(server)).toHaveLength(beforeSave);
+      expect(server.repo.headOid()).toBe(r1Head);
+      expect(entrySummary(server.repo.head())).toBe('Original summary');
+      const draftAfter = await readDraftRecord(page, key);
+      expect(draftAfter).not.toBeNull();
+      expect(JSON.stringify(draftAfter!.files)).toContain('Draft R0 without sessionStorage');
       await context.close();
     });
   });
@@ -660,6 +934,179 @@ test.describe('Stage 2 concurrency safety gate with unmodified @keystatic/core@0
     });
   });
 
+  test('a second same-origin GET /tree at a newer revision cannot replace the loaded R0 edit base before typing', async () => {
+    await withGuardedBrowser(async ({ server, browser }) => {
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      await openEntry(page, server);
+      const key = collectionDraftKey('hello-world');
+      const r0Token = (await getAdapterSnapshot(page)).revision;
+      expect(r0Token).toBeTruthy();
+      const r1Head = pushUnrelatedChange(server, 'Push before unused tree read.\n');
+
+      const treeRead = await page.evaluate(async () => {
+        const response = await fetch('/api/keystatic/tree', { headers: { 'no-cors': '1' } });
+        return {
+          status: response.status,
+          revision: response.headers.get('x-keystatic-revision'),
+        };
+      });
+      expect(treeRead.status).toBe(200);
+      expect(treeRead.revision).toBeTruthy();
+      expect(treeRead.revision).not.toBe(r0Token);
+
+      const snapshotBeforeTyping = await getAdapterSnapshot(page);
+      expect(snapshotBeforeTyping.revision).toBe(r0Token);
+      expect(
+        snapshotBeforeTyping.events.some((event) => event.kind === 'tree-response-ignored')
+      ).toBe(true);
+
+      await page.getByLabel('Summary').fill('Fresh edit after unused tree read');
+      await waitForDraftSidecar(page, key);
+      const snapshotAfterTyping = await getAdapterSnapshot(page);
+      expect(snapshotAfterTyping.revision).toBe(r0Token);
+      expect(snapshotAfterTyping.draftBases[JSON.stringify(key)].revision).toBe(r0Token);
+
+      const beforeSave = updateExchanges(server).length;
+      await clickUpdate(page);
+      await waitForConflictedSave(page, beforeSave, server);
+      const conflict = latestUpdateExchange(server);
+      expect(conflict.status).toBe(409);
+      expect(conflict.requestHeaders['x-keystatic-revision']).toBe(r0Token);
+      await expect(page.getByLabel('Summary')).toHaveValue('Fresh edit after unused tree read');
+      expect(server.repo.headOid()).toBe(r1Head);
+      expect(entrySummary(server.repo.head())).toBe('Original summary');
+      await context.close();
+    });
+  });
+
+  test('overlapping tree reads: a newer GET /tree that resolves first is ignored while the R0 form loads', async () => {
+    await withGuardedBrowser(async ({ server, browser }) => {
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      server.queueFault({ target: 'tree', delayMs: 900 });
+      const navigation = page.goto(
+        `${server.url}/keystatic/collection/posts/item/hello-world`,
+        { waitUntil: 'domcontentloaded' }
+      );
+      await waitUntil(() => server.httpLog.some((exchange) => exchange.path === '/api/keystatic/tree'), {
+        message: 'initial tree request did not arrive',
+      });
+      const firstTree = server.httpLog.find((exchange) => exchange.path === '/api/keystatic/tree')!;
+      const r0Token = firstTree.responseHeaders['x-keystatic-revision'];
+      expect(r0Token).toBeTruthy();
+
+      const r1Head = pushUnrelatedChange(server, 'Push during overlapping tree reads.\n');
+      const overlappingRead = await page.evaluate(async () => {
+        const response = await fetch('/api/keystatic/tree', { headers: { 'no-cors': '1' } });
+        return {
+          status: response.status,
+          revision: response.headers.get('x-keystatic-revision'),
+        };
+      });
+      expect(overlappingRead.status).toBe(200);
+      expect(overlappingRead.revision).toBeTruthy();
+      expect(overlappingRead.revision).not.toBe(r0Token);
+      const midSnapshot = await getAdapterSnapshot(page);
+      expect(midSnapshot.revision).not.toBe(overlappingRead.revision);
+
+      await navigation;
+      await page.getByLabel('Summary').waitFor({ state: 'visible' });
+      await page.waitForFunction(() =>
+        Boolean((window as unknown as { __ksbAdapter?: unknown }).__ksbAdapter)
+      );
+      await expect(page.getByLabel('Summary')).toHaveValue('Original summary');
+      const snapshot = await getAdapterSnapshot(page);
+      expect(snapshot.revision).toBe(r0Token);
+      expect(snapshot.events.some((event) => event.kind === 'tree-response-ignored')).toBe(true);
+
+      const key = collectionDraftKey('hello-world');
+      await page.getByLabel('Summary').fill('Overlapping tree stale edit');
+      await waitForDraftSidecar(page, key);
+      const beforeSave = updateExchanges(server).length;
+      await clickUpdate(page);
+      await waitForConflictedSave(page, beforeSave, server);
+      const conflict = latestUpdateExchange(server);
+      expect(conflict.status).toBe(409);
+      expect(conflict.requestHeaders['x-keystatic-revision']).toBe(r0Token);
+      await expect(page.getByLabel('Summary')).toHaveValue('Overlapping tree stale edit');
+      expect(server.repo.headOid()).toBe(r1Head);
+      expect(entrySummary(server.repo.head())).toBe('Original summary');
+      await context.close();
+    });
+  });
+
+  test('fetch interception is scoped to the editor origin: foreign /api/keystatic requests do not change the revision', async () => {
+    await withGuardedBrowser(async ({ server, browser }) => {
+      const context = await browser.newContext();
+      const foreignRequests: Array<{ method: string; url: string; headers: Record<string, string> }> = [];
+      await context.route('https://foreign.example/**', async (route) => {
+        const request = route.request();
+        foreignRequests.push({
+          method: request.method(),
+          url: request.url(),
+          headers: request.headers(),
+        });
+        if (request.method() === 'OPTIONS') {
+          await route.fulfill({
+            status: 204,
+            headers: {
+              'access-control-allow-origin': '*',
+              'access-control-allow-methods': 'GET, POST, OPTIONS',
+              'access-control-allow-headers': '*',
+            },
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          headers: {
+            'content-type': request.method() === 'GET' ? 'application/json' : 'text/plain',
+            'access-control-allow-origin': '*',
+            'access-control-expose-headers': 'x-keystatic-revision',
+            'x-keystatic-revision': 'forged-cross-origin-token',
+          },
+          body: '[]',
+        });
+      });
+      const page = await context.newPage();
+      await openEntry(page, server);
+      const r0Token = (await getAdapterSnapshot(page)).revision;
+      expect(r0Token).toBeTruthy();
+
+      const foreignResult = await page.evaluate(async () => {
+        const tree = await fetch('https://foreign.example/api/keystatic/tree');
+        const update = await fetch('https://foreign.example/api/keystatic/update', {
+          method: 'POST',
+          headers: { 'content-type': 'text/plain' },
+          body: JSON.stringify({ additions: [], deletions: [] }),
+        });
+        return {
+          treeStatus: tree.status,
+          treeRevision: tree.headers.get('x-keystatic-revision'),
+          updateStatus: update.status,
+          updateRevision: update.headers.get('x-keystatic-revision'),
+        };
+      });
+      expect(foreignResult).toEqual({
+        treeStatus: 200,
+        treeRevision: 'forged-cross-origin-token',
+        updateStatus: 200,
+        updateRevision: 'forged-cross-origin-token',
+      });
+      const snapshot = await getAdapterSnapshot(page);
+      expect(snapshot.revision).toBe(r0Token);
+      const foreignTreeRequest = foreignRequests.find((request) => request.method === 'GET');
+      const foreignUpdateRequest = foreignRequests.find((request) => request.method === 'POST');
+      expect(foreignTreeRequest).toBeDefined();
+      expect(foreignUpdateRequest).toBeDefined();
+      expect(foreignTreeRequest!.headers['x-keystatic-revision']).toBeUndefined();
+      expect(foreignUpdateRequest!.headers['x-keystatic-revision']).toBeUndefined();
+      expect(server.httpLog.some((exchange) => exchange.path === '/api/keystatic/update')).toBe(false);
+      await context.close();
+    });
+  });
+
   test('guarded delete succeeds when the revision is current (adapter attaches the revision header)', async () => {
     await withGuardedBrowser(async ({ server, browser }) => {
       const context = await browser.newContext();
@@ -765,6 +1212,52 @@ test.describe('Stage 2 concurrency safety gate with unmodified @keystatic/core@0
       await waitForUnsavedBadgeGone(page);
       expect(latestUpdateExchange(server).status).toBe(200);
       expect(entrySummary(server.repo.head())).toBe('Fresh after discard');
+      await context.close();
+    });
+  });
+
+  test('discarding a restored draft, reloading, and deleting the entry succeeds without an orphaned sidecar 409', async () => {
+    await withGuardedBrowser(async ({ server, browser }) => {
+      const context = await browser.newContext();
+      const firstTab = await context.newPage();
+      await openEntry(firstTab, server);
+      const key = collectionDraftKey('hello-world');
+      await firstTab.getByLabel('Summary').fill('Draft to discard before delete');
+      await waitForDraftSidecar(firstTab, key);
+      await waitForDraftRecord(firstTab, key);
+      await firstTab.close();
+
+      const page = await context.newPage();
+      await openEntry(page, server);
+      await page.waitForFunction(() =>
+        Boolean((window as unknown as { __ksbAdapter?: unknown }).__ksbAdapter)
+      );
+      await expect(page.getByLabel('Summary')).toHaveValue('Draft to discard before delete');
+      expect((await getAdapterSnapshot(page)).draftBases[JSON.stringify(key)].unknown).toBe(true);
+
+      await page.getByRole('button', { name: 'Reset changes' }).click();
+      await expect(page.getByLabel('Summary')).toHaveValue('Original summary');
+      await waitUntil(async () => (await readDraftRecord(page, key)) === null, {
+        message: 'draft record was not deleted after Reset changes',
+      });
+      await page.reload({ waitUntil: 'networkidle' });
+      await page.getByLabel('Summary').waitFor({ state: 'visible' });
+      await page.waitForFunction(() =>
+        Boolean((window as unknown as { __ksbAdapter?: unknown }).__ksbAdapter)
+      );
+      await expect(page.getByLabel('Summary')).toHaveValue('Original summary');
+      await waitForAdapterEvent(page, 'draft-scan-removed-orphaned-sidecar');
+      expect((await getAdapterSnapshot(page)).draftBases[JSON.stringify(key)]).toBeUndefined();
+
+      await page.getByRole('button', { name: 'Delete entry…' }).click();
+      await page.getByRole('button', { name: 'Yes, delete' }).waitFor({ state: 'visible' });
+      const beforeDelete = updateExchanges(server).length;
+      await page.getByRole('button', { name: 'Yes, delete' }).click();
+      await waitUntil(() => updateExchanges(server).length > beforeDelete);
+      await waitForAdapterEvent(page, 'update-committed');
+      await page.waitForURL(/\/keystatic\/collection\/posts$/);
+      expect(latestUpdateExchange(server).status).toBe(200);
+      expect(server.repo.head().files.has('content/posts/hello-world.json')).toBe(false);
       await context.close();
     });
   });

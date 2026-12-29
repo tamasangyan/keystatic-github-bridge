@@ -348,6 +348,37 @@ test.describe('protocol mode contract (Keystatic 0.6.10 local API compatibility)
     }
   });
 
+  test('tree entries and Git tree oids use UTF-8 byte ordering for sibling names', () => {
+    const repo = new TestRepository();
+    const e000Bytes = new Uint8Array([1, 2, 3]);
+    const emojiBytes = new Uint8Array([4, 5, 6]);
+    repo.seedInitial(
+      new Map([
+        ['\uE000.png', e000Bytes],
+        ['😀.png', emojiBytes],
+      ])
+    );
+    const entries = repo.head().entries;
+    const e000Index = entries.findIndex((entry) => entry.path === '\uE000.png');
+    const emojiIndex = entries.findIndex((entry) => entry.path === '😀.png');
+    expect(e000Index).toBeGreaterThanOrEqual(0);
+    expect(emojiIndex).toBeGreaterThanOrEqual(0);
+    // Git compares tree names as UTF-8 bytes: U+E000 (EE 80 80) sorts before
+    // U+1F600 (F0 9F 98 80), unlike JavaScript UTF-16 order.
+    expect(e000Index).toBeLessThan(emojiIndex);
+
+    const body = Buffer.concat([
+      Buffer.from(`100644 \uE000.png\0`, 'utf8'),
+      Buffer.from(gitBlobSha(e000Bytes), 'hex'),
+      Buffer.from('100644 😀.png\0', 'utf8'),
+      Buffer.from(gitBlobSha(emojiBytes), 'hex'),
+    ]);
+    const expectedTreeOid = createHash('sha1')
+      .update(Buffer.concat([Buffer.from(`tree ${body.byteLength}\0`, 'utf8'), body]))
+      .digest('hex');
+    expect(repo.head().treeOid).toBe(expectedTreeOid);
+  });
+
   test('GET /blob/{sha}/{path} verifies path + Git blob sha and decodes URL-encoded paths', async () => {
     const { repo, bridge } = makeProtocolBridge({ prefixes: ALLOWED_PATHS });
     const tree = (await (await bridge.handler(await treeRequest())).json()) as Array<{
@@ -638,7 +669,12 @@ test.describe('guarded mode server-side revision contract', () => {
       await updateRequest('/api/keystatic/update', baseUpdatePayload())
     );
     expect(missing.status).toBe(428);
-    expect(await responseText(missing)).toBe(MESSAGES.missingRevisionUpdate);
+    const missingMessage = await responseText(missing);
+    expect(missingMessage).toBe(MESSAGES.missingRevisionUpdate);
+    expect(missingMessage).toContain('Copy your changes');
+    expect(missingMessage).toContain('discard the draft');
+    expect(missingMessage).toContain('reload the page');
+    expect(missingMessage).toContain('still in the editor');
     expect(await responseText(await bridge.handler(await updateRequest('/api/keystatic/update', baseUpdatePayload())))).toContain('still in the editor');
 
     // Update: malformed token -> 400; tampered/invalid signature -> 403; wrong branch -> 403.
@@ -650,7 +686,11 @@ test.describe('guarded mode server-side revision contract', () => {
       })
     );
     expect(malformed.status).toBe(400);
-    expect(await responseText(malformed)).toBe(MESSAGES.malformedRevisionUpdate);
+    const malformedMessage = await responseText(malformed);
+    expect(malformedMessage).toBe(MESSAGES.malformedRevisionUpdate);
+    expect(malformedMessage).toContain('Copy your changes');
+    expect(malformedMessage).toContain('discard the draft');
+    expect(malformedMessage).toContain('reload the page');
 
     const tamperedToken = freshToken.slice(0, -2) + (freshToken.endsWith('a') ? 'bb' : 'aa');
     const tampered = await bridge.handler(
@@ -661,7 +701,11 @@ test.describe('guarded mode server-side revision contract', () => {
       })
     );
     expect(tampered.status).toBe(403);
-    expect(await responseText(tampered)).toBe(MESSAGES.invalidRevisionUpdate);
+    const tamperedMessage = await responseText(tampered);
+    expect(tamperedMessage).toBe(MESSAGES.invalidRevisionUpdate);
+    expect(tamperedMessage).toContain('Copy your changes');
+    expect(tamperedMessage).toContain('discard the draft');
+    expect(tamperedMessage).toContain('reload the page');
 
     const wrongBranchToken = createRevisionCodec(FIXTURE_SECRET).sign({
       branch: 'other',

@@ -1,4 +1,5 @@
 import { chromium } from '@playwright/test';
+import type { Browser } from '@playwright/test';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,8 +12,9 @@ const fixturePath = path.resolve(__dirname, '..', 'fixtures', 'protocol', 'obser
 export async function buildProtocolFlowFixture() {
   const server = await startProtocolServer();
   const seedCommitOid = server.repo.headOid();
-  const browser = await chromium.launch({ headless: true });
+  let browser: Browser | null = null;
   try {
+    browser = await chromium.launch({ headless: true });
     const context = await browser.newContext();
     const page = await context.newPage();
     const result = await runProtocolScenario(page, server);
@@ -25,8 +27,11 @@ export async function buildProtocolFlowFixture() {
       steps: result.steps,
     };
   } finally {
-    await browser.close();
-    await server.close();
+    try {
+      if (browser) await browser.close();
+    } finally {
+      await server.close();
+    }
   }
 }
 

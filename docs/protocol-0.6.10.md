@@ -208,7 +208,7 @@ The fixture seed repository is deterministic (`server/fixtures.ts`): JSON collec
 
 1. **Drafts live in IndexedDB**, database `keystatic`, object store `items`, keyed by arrays such as `["collection", collection, slug]`, `["collection-create", collection, ...optionalDuplicateSlug]`, and `["singleton", singleton]`. Collection/singleton draft values include `{ version: 1, savedAt, slug?, beforeTreeKey, files: Map<string, Uint8Array> }`; create drafts omit `beforeTreeKey`.
 2. **Drafts are written on every edit and are shared across tabs** of the same origin (IndexedDB is not per-tab). `beforeTreeKey` is derived from the entry's schema-relevant tree entries via `getTreeKey()` — it is a per-entry file/directory sha concatenation, **not** a branch revision, and cannot prove branch-wide concurrency.
-3. **Draft restore hazard in 0.6.10:** on page mount, `useHasChanged()` starts as `false` until async serialization completes, so the draft effect calls `delDraft(key)` even when a restored draft is on screen; it then re-saves the restored draft with the *new* current tree's `beforeTreeKey`. A restored draft therefore loses its original `beforeTreeKey` and can silently look like it belongs to the newer tree. The Stage 2 adapter works around this without modifying Keystatic by recording draft-base metadata per tab and preserving it across that delete/rewrite; see `docs/concurrency-gate.md`.
+3. **Draft restore hazard in 0.6.10:** on page mount, `useHasChanged()` starts as `false` until async serialization completes, so the draft effect calls `delDraft(key)` even when a restored draft is on screen; it then re-saves the restored draft with the *new* current tree's `beforeTreeKey`. A restored draft therefore loses its original `beforeTreeKey` and can silently look like it belongs to the newer tree. The Stage 2 adapter works around this without modifying Keystatic by recording draft-base metadata per tab (in-memory + best-effort `sessionStorage`) bound to the exact persisted draft record instance via `__ksbDraftInstanceId`, preserving it across that delete/rewrite, treating missing/mismatched identity as unknown, restoring the losing tab's draft on conflict, and ignoring later/unused tree reads; see `docs/concurrency-gate.md`.
 4. **Draft restore warning is UX only:** Keystatic shows a toast when `draft.treeKey` differs from the current `localTreeKey`, but it still allows saving over the newer branch; the local update payload has no stale check.
 5. **Image/asset normalization** as described above; `fields.image` media path includes the entry slug directory.
 6. **No protocol-level validation of branch freshness** and no atomic write in local mode; both are bridge responsibilities.
@@ -229,13 +229,14 @@ Upstream improvements would make the compatibility layer less fragile, but are n
 From `spikes/protocol-concurrency/` (Node 22/26, npm):
 
 ```sh
-npm install
-npm test                 # builds UI + runs contract, protocol, concurrency suites
-npm run test:contract    # pinned version, fixture replay, protocol/guarded contract tests
-npm run test:protocol    # real browser Stage 1 flow + fixture equality
-npm run test:concurrency # real browser Stage 2 gate matrix
-npm run capture:fixtures # re-capture fixtures/protocol/observed-flow.json
-npm run dev              # manual server; see spike README for modes/URL
+npm ci
+npx playwright install chromium   # or --with-deps on Linux/CI
+npm run verify                   # typecheck + build UI + all 38 Playwright tests
+npm run test:contract            # 12 tests: pinned version, fixture replay, protocol/guarded contract tests
+npm run test:protocol            # 2 tests: real browser Stage 1 flow + fixture equality
+npm run test:concurrency         # 24 tests: real browser Stage 2 gate matrix + review regressions
+npm run capture:fixtures         # builds UI, then re-captures fixtures/protocol/observed-flow.json
+npm run dev                      # manual server; see spike README for modes/URL
 ```
 
-Playwright 1.66.1 is pinned and uses Chromium (`npx playwright install chromium` if the browser binaries are not already installed).
+`.github/workflows/protocol-gate.yml` runs the equivalent locked install, Chromium install, and `npm run verify` for pull requests and pushes to `main`. Playwright 1.66.1 is pinned and uses Chromium (`npx playwright install chromium` if the browser binaries are not already installed).

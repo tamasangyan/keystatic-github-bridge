@@ -1,4 +1,5 @@
 import { chromium, expect, test } from '@playwright/test';
+import type { Browser } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startTestServer } from '../server/http-server';
@@ -15,8 +16,9 @@ test.describe('Stage 1 protocol feasibility with unmodified @keystatic/core@0.6.
     };
     const server = await startProtocolServer();
     expect(server.repo.headOid()).toBe(fixture.seedCommitOid);
-    const browser = await chromium.launch({ headless: true });
+    let browser: Browser | null = null;
     try {
+      browser = await chromium.launch({ headless: true });
       const context = await browser.newContext();
       const page = await context.newPage();
       const pageErrors: string[] = [];
@@ -62,8 +64,11 @@ test.describe('Stage 1 protocol feasibility with unmodified @keystatic/core@0.6.
       // no other page errors are expected.
       expect(pageErrors.filter((message) => !message.includes('Minified React error #520'))).toEqual([]);
     } finally {
-      await browser.close();
-      await server.close();
+      try {
+        if (browser) await browser.close();
+      } finally {
+        await server.close();
+      }
     }
   });
 
@@ -73,8 +78,9 @@ test.describe('Stage 1 protocol feasibility with unmodified @keystatic/core@0.6.
       adapterEnabled: false,
       allowedPathPrefixes: ALLOWED_PATHS,
     });
-    const browser = await chromium.launch({ headless: true });
+    let browser: Browser | null = null;
     try {
+      browser = await chromium.launch({ headless: true });
       const context = await browser.newContext();
       const page = await context.newPage();
       await page.goto(`${server.url}/keystatic/collection/posts/item/hello-world`, {
@@ -89,8 +95,11 @@ test.describe('Stage 1 protocol feasibility with unmodified @keystatic/core@0.6.
       expect(blob?.status).toBe(428);
       expect(server.httpLog.some((exchange) => exchange.path === '/api/keystatic/update')).toBe(false);
     } finally {
-      await browser.close();
-      await server.close();
+      try {
+        if (browser) await browser.close();
+      } finally {
+        await server.close();
+      }
     }
   });
 });

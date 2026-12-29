@@ -6,7 +6,7 @@ Self-contained executable spike for GitHub issues #2 (Stage 1 protocol feasibili
 - Gate report and adapter design: [`docs/concurrency-gate.md`](../../docs/concurrency-gate.md)
 - Captured browser wire fixture: [`fixtures/protocol/observed-flow.json`](fixtures/protocol/observed-flow.json)
 
-This directory is intentionally self-contained (own `package.json`/lockfile/tests) and does not touch the root package, `src/`, `/client`, or CI. **No npm publish, registry login, GitHub credentials, real GitHub write, or deployment is used.**
+This directory is intentionally self-contained (own `package.json`/lockfile/tests) and does not touch the root package, `src/`, `/client`, or the root CI configuration. It has its own workflow, `.github/workflows/protocol-gate.yml`, which installs the locked spike dependencies and Playwright Chromium and runs `npm run verify` on pull requests and pushes to `main`. **No npm publish, registry login, GitHub credentials, real GitHub write, or deployment is used.**
 
 ## What is here
 
@@ -18,9 +18,9 @@ This directory is intentionally self-contained (own `package.json`/lockfile/test
 - `src/keystatic.config.ts`, `src/main.tsx` — minimal editor host rendering unmodified `<Keystatic>` from `@keystatic/core@0.6.10`.
 - `src/adapter.ts` — editor-only browser adapter prototype: per-tab signed revision binding via `fetch` wrapper + per-tab `sessionStorage` draft-base sidecar + IndexedDB draft interception.
 - `tests/protocol-scenario.ts` — shared real-browser Stage 1 flow (load entries/media, edit, rename, upload image, singleton, create, reload, delete).
-- `tests/contract.spec.ts` — version pin, fixture replay byte-for-byte, protocol contract + guarded server rejection/snapshot tests (11 tests).
+- `tests/contract.spec.ts` — version pin, fixture replay byte-for-byte, protocol contract + guarded server rejection/snapshot tests (12 tests).
 - `tests/protocol.spec.ts` — unmodified UI Stage 1 e2e + fixture equality + guarded fail-closed without adapter (2 tests).
-- `tests/concurrency.spec.ts` — Stage 2 gate matrix against unmodified UI (16 tests).
+- `tests/concurrency.spec.ts` — Stage 2 gate matrix against unmodified UI (24 tests).
 - `scripts/capture-protocol-fixtures.ts` — regenerates `fixtures/protocol/observed-flow.json` from a real browser run.
 
 ## Pinned dependencies
@@ -41,17 +41,17 @@ npm install
 
 ```sh
 npm run typecheck          # tsc --noEmit
-npm test                   # builds UI (vite build) + runs all 29 Playwright tests
-npm run test:contract      # 11 tests: version pin, fixture replay, protocol + guarded server contract
+npm test                   # builds UI (vite build) + runs all 38 Playwright tests
+npm run test:contract      # 12 tests: version pin, fixture replay, protocol + guarded server contract
 npm run test:protocol      # 2 tests: unmodified UI Stage 1 flow + fixture equality; adapter-absent fail-closed
-npm run test:concurrency   # 16 tests: Stage 2 concurrency gate matrix in real Chromium
-npm run capture:fixtures   # regenerate fixtures/protocol/observed-flow.json from real browser
+npm run test:concurrency   # 24 tests: Stage 2 concurrency gate matrix in real Chromium
+npm run capture:fixtures   # builds UI, then regenerates fixtures/protocol/observed-flow.json from real browser
 npm run dev                # manual local server (see below)
 ```
 
-`npm test`/suite scripts rebuild `dist-ui/` automatically. Playwright runs single-worker (deterministic) and reports to stdout; `test-results/`, `dist-ui/`, `node_modules/` are git-ignored.
+`npm test`/suite scripts rebuild `dist-ui/` automatically. `capture:fixtures` also builds `dist-ui/` first. Playwright runs single-worker (deterministic) and reports to stdout; `test-results/`, `dist-ui/`, `node_modules/` are git-ignored.
 
-Expected current result (documented in `docs/concurrency-gate.md`): **29 passed** (`typecheck` clean).
+Expected current result (documented in `docs/concurrency-gate.md`): **38 passed** (`typecheck` clean).
 
 ## Manual dev server
 
@@ -60,7 +60,7 @@ npm run build:ui
 npm run dev
 ```
 
-- Defaults to guarded mode with the browser adapter enabled; open `http://127.0.0.1:4180/keystatic`.
+- Defaults to guarded mode with the browser adapter enabled; run `npm run dev` and open the URL printed by the server (it binds an ephemeral local port, e.g. `http://127.0.0.1:<port>/keystatic`).
 - `BRIDGE_MODE=protocol ADAPTER=0 npm run dev` runs the raw Stage 1-style stub without the adapter.
 - `BRIDGE_MODE=guarded` exposes `GET /tree` (mints `x-keystatic-revision`), revision-pinned `GET /blob/...`, and guarded `POST /update`; the adapter attaches the per-tab revision and preserves draft bases.
 - The dev server uses the same in-memory fixture repo; restarting resets it. It never talks to GitHub.
@@ -68,13 +68,14 @@ npm run dev
 ## Stage 2 scenarios covered (see gate doc for evidence table)
 
 1. Two separate editors changing the same entry (stale editor blocked, work preserved).
-2. Two tabs in one session (independent revisions, stale tab blocked).
-3. Restored drafts with mismatched base (same-tab reload after push: original token sent → 409) and unknown base (new tab/session without sidecar: blocked locally, zero update requests).
+2. Two tabs in one session (independent revisions, stale tab blocked) plus 409 draft recovery across reload when the winner deletes the shared draft.
+3. Restored drafts with mismatched base (same-tab reload after push: original token sent → 409), unknown base (new tab/session without sidecar: blocked locally, zero update requests), and storage failure (`sessionStorage` unavailable: in-memory unknown base still fails closed).
 4. Concurrent saves racing each other (exactly one 200/commit, one 409, no retry).
-5. Navigation/cache races: delayed stale `/tree`, delayed stale `/blob` (snapshot-pinned), reload after remote change (fresh tree/blob, no stale HTTP cache), back/forward SPA navigation restoring draft with old revision.
+5. Navigation/cache races: delayed stale `/tree`, delayed stale `/blob` (snapshot-pinned), reload after remote change (fresh tree/blob, no stale HTTP cache), back/forward SPA navigation restoring draft with old revision, unused second same-origin `/tree` read, overlapping tree read resolving before the delayed initial response, and cross-origin fetch passthrough.
 6. Unrelated branch push between load and save / delete / singleton update (all 409, no writes).
 7. Unsaved work + IndexedDB draft preserved on conflict with actionable plain-text message and no silent retry/rebase.
-8. Positive controls: known-base restored draft saves normally; discard+reload recovery works; guarded delete with current revision succeeds.
+8. Cross-tab draft-instance identity/provenance (a sidecar for the same key cannot authorize a different persisted draft instance; mismatch marks unknown and blocks).
+9. Positive controls and cleanup: known-base restored draft saves normally; discard+reload recovery works; discard+reload+delete succeeds after orphaned sidecar reconciliation; guarded delete with current revision succeeds.
 
 ## Fixture provenance
 

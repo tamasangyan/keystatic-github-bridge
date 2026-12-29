@@ -51,7 +51,8 @@ type TreeNode = FileNode | DirNode;
 function compareTreeNames(a: string, nodeA: TreeNode, b: string, nodeB: TreeNode): number {
   const aName = nodeA.kind === 'dir' ? `${a}/` : a;
   const bName = nodeB.kind === 'dir' ? `${b}/` : b;
-  return aName < bName ? -1 : aName > bName ? 1 : 0;
+  // Git sorts tree entry names by raw UTF-8 byte order, not JS UTF-16 order.
+  return Buffer.compare(Buffer.from(aName, 'utf8'), Buffer.from(bName, 'utf8'));
 }
 
 function gitTreeOid(children: Map<string, TreeNode>): string {

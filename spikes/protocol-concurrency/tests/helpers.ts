@@ -174,11 +174,14 @@ export async function readDraftRecord(page: Page, key: string[]): Promise<DraftR
     try {
       if (!db.objectStoreNames.contains('items')) return null;
       const tx = db.transaction('items', 'readonly');
-      const request = tx.objectStore('items').get(draftKey);
-      const value = await new Promise<unknown>((resolve, reject) => {
-        request.onsuccess = () => resolve(request.result);
+      // Use getAll (not the adapter-patched get) so test inspection never
+      // mutates the adapter's restoredKeys/base state.
+      const request = tx.objectStore('items').getAll(draftKey);
+      const values = await new Promise<unknown[]>((resolve, reject) => {
+        request.onsuccess = () => resolve(request.result as unknown[]);
         request.onerror = () => reject(request.error);
       });
+      const value = values[0];
       if (!value || typeof value !== 'object') return null;
       const record = value as {
         savedAt?: unknown;

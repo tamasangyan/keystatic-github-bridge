@@ -7,7 +7,7 @@
   "scripts": {
     "build:ui": "vite build",
     "dev": "tsx server/dev.ts",
-    "capture:fixtures": "tsx scripts/capture-protocol-fixtures.ts",
+    "capture:fixtures": "npm run build:ui && tsx scripts/capture-protocol-fixtures.ts",
     "test": "npm run build:ui && playwright test",
     "test:contract": "npm run build:ui && playwright test tests/contract.spec.ts",
     "test:protocol": "npm run build:ui && playwright test tests/protocol.spec.ts",
