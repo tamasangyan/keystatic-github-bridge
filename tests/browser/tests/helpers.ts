@@ -32,12 +32,16 @@ export async function waitUntil(
 export async function newTestContext(
   browser: Browser,
   server: BrowserTestServer,
+  options: { initScript?: () => void } = {},
 ): Promise<BrowserContext> {
   const context = await browser.newContext({
     // Send the test-only Basic credentials preemptively so API requests do not
     // incur a 401 challenge/retry (and fault injection targets the real call).
     extraHTTPHeaders: { Authorization: basicAuthHeader() },
   });
+  if (options.initScript !== undefined) {
+    await context.addInitScript(options.initScript);
+  }
   await context.route('**/*', async (route) => {
     const url = new URL(route.request().url());
     if (url.origin === server.url) {
@@ -154,11 +158,14 @@ export async function readDraftRecord(
     try {
       if (!db.objectStoreNames.contains('items')) return null;
       const tx = db.transaction('items', 'readonly');
-      const request = tx.objectStore('items').get(draftKey);
-      const value = await new Promise<unknown>((resolve, reject) => {
-        request.onsuccess = () => resolve(request.result);
+      // Use getAll (not the adapter-patched get) so test inspection never
+      // mutates the adapter's restoredKeys/base state.
+      const request = tx.objectStore('items').getAll(draftKey);
+      const values = await new Promise<unknown[]>((resolve, reject) => {
+        request.onsuccess = () => resolve(request.result as unknown[]);
         request.onerror = () => reject(request.error);
       });
+      const value = values[0];
       if (!value || typeof value !== 'object') return null;
       const record = value as {
         savedAt?: unknown;

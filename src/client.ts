@@ -5,15 +5,19 @@ import { UNKNOWN_DRAFT_BASE_MESSAGE } from './internal/messages.js';
  *
  * It does not patch Keystatic. It wraps browser primitives the 0.6.10 local
  * editor already uses:
- *  - `window.fetch` binds this tab to signed revisions returned by GET /tree,
- *    attaches revisions to blob/update requests, and never retries or rebases.
- *  - `IDBObjectStore` interception records which signed revision each draft was
- *    created against in a per-tab sessionStorage sidecar. Restored drafts keep
- *    their original base revision (or become "unknown") even though Keystatic
- *    0.6.10 spuriously deletes the draft on mount and rewrites it with the
- *    current tree's beforeTreeKey.
+ *  - `window.fetch` binds this tab to the signed revision returned by the
+ *    first same-origin GET /tree request for the loaded editor context,
+ *    attaches it to blob/update requests, and never retries or rebases.
+ *  - `IDBObjectStore` interception records which signed revision each
+ *    persisted draft instance was created against, in per-tab memory plus a
+ *    best-effort sessionStorage sidecar. Each draft record carries an adapter
+ *    instance id so a sidecar only applies to the exact record instance it was
+ *    written for; a replaced/missing/unprovable record is treated as unknown
+ *    and blocked. Restored drafts keep their original base revision (or become
+ *    "unknown") even though Keystatic 0.6.10 spuriously deletes the draft on
+ *    mount and rewrites it with the current tree's beforeTreeKey.
  *
- * The current revision and draft-base sidecars live in per-tab memory /
+ * The current revision and the draft-base sidecar live in per-tab memory /
  * sessionStorage, never in a cookie or cross-tab storage. No GitHub credentials
  * or signing secrets exist in this module.
  */
@@ -23,6 +27,7 @@ const DRAFT_STORE = 'items';
 const SIDECAR_PREFIX = 'keystatic-github-bridge:draft-base:';
 const DEFAULT_BASE_PATH = '/api/keystatic';
 const DEFAULT_REVISION_HEADER = 'x-keystatic-revision';
+const DRAFT_INSTANCE_FIELD = '__ksbDraftInstanceId';
 const MAX_EVENTS = 200;
 
 export interface DraftBase {
@@ -30,6 +35,8 @@ export interface DraftBase {
   readonly unknown: boolean;
   readonly beforeTreeKey: string | null;
   readonly source: 'draft-write' | 'startup-scan' | 'observed-read';
+  /** Identity of the exact persisted draft record this base belongs to. */
+  readonly instanceId: string | null;
 }
 
 export interface KeystaticBridgeClientEvent {
@@ -71,11 +78,28 @@ interface NormalizedOptions {
   readonly onEvent: ((event: KeystaticBridgeClientEvent) => void) | undefined;
 }
 
+interface DraftSnapshot {
+  readonly key: unknown;
+  readonly record: unknown;
+  readonly base: DraftBase;
+}
+
 interface InternalState {
   revision: string | null;
   readonly events: KeystaticBridgeClientEvent[];
-  /** Draft keys that existed in IndexedDB when this page loaded/read them. */
+  /** True once the first GET /tree request for this page context was issued. */
+  treeRequestStarted: boolean;
+  /** Draft keys restored in this page context. */
   readonly restoredKeys: Set<string>;
+  /**
+   * Authoritative per-page draft-base map. sessionStorage is only best-effort
+   * persistence across reloads; when it is unavailable the in-memory entries
+   * still fail closed instead of falling back to the latest tree revision.
+   */
+  readonly draftBases: Map<string, DraftBase>;
+  /** Latest draft record written by this tab per key, for conflict recovery. */
+  readonly tabDrafts: Map<string, DraftSnapshot>;
+  readonly storageWarningsLogged: Set<string>;
 }
 
 interface ActiveClient {
@@ -84,6 +108,10 @@ interface ActiveClient {
 }
 
 let activeClient: ActiveClient | null = null;
+let rawIdbGet: typeof IDBObjectStore.prototype.get | null = null;
+let rawIdbPut: typeof IDBObjectStore.prototype.put | null = null;
+let rawIdbDelete: typeof IDBObjectStore.prototype.delete | null = null;
+let instanceCounter = 0;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -160,60 +188,6 @@ function sidecarStorageKey(serializedKey: string): string {
   return SIDECAR_PREFIX + encodeURIComponent(serializedKey);
 }
 
-function readSidecar(serializedKey: string): DraftBase | null {
-  try {
-    const raw = window.sessionStorage.getItem(sidecarStorageKey(serializedKey));
-    if (!raw) return null;
-    const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed)) return null;
-    const revision = typeof parsed.revision === 'string' ? parsed.revision : null;
-    return {
-      revision,
-      unknown: parsed.unknown === true || revision === null,
-      beforeTreeKey: typeof parsed.beforeTreeKey === 'string' ? parsed.beforeTreeKey : null,
-      source:
-        parsed.source === 'startup-scan' || parsed.source === 'observed-read'
-          ? parsed.source
-          : 'draft-write',
-    };
-  } catch {
-    return null;
-  }
-}
-
-function writeSidecar(serializedKey: string, value: DraftBase): void {
-  try {
-    window.sessionStorage.setItem(sidecarStorageKey(serializedKey), JSON.stringify(value));
-  } catch {
-    // If sessionStorage is unavailable, saves fail closed because no sidecar can
-    // be read for restored drafts.
-  }
-}
-
-function removeSidecar(serializedKey: string): void {
-  try {
-    window.sessionStorage.removeItem(sidecarStorageKey(serializedKey));
-  } catch {
-    // Ignore unavailable storage.
-  }
-}
-
-function listSidecars(): Record<string, DraftBase> {
-  const out: Record<string, DraftBase> = {};
-  try {
-    for (let i = 0; i < window.sessionStorage.length; i += 1) {
-      const storageKey = window.sessionStorage.key(i);
-      if (!storageKey || !storageKey.startsWith(SIDECAR_PREFIX)) continue;
-      const serialized = decodeURIComponent(storageKey.slice(SIDECAR_PREFIX.length));
-      const value = readSidecar(serialized);
-      if (value) out[serialized] = value;
-    }
-  } catch {
-    // Ignore unavailable storage.
-  }
-  return out;
-}
-
 function log(
   state: InternalState,
   options: NormalizedOptions,
@@ -238,12 +212,157 @@ function log(
   }
 }
 
+function logStorageFailure(
+  state: InternalState,
+  options: NormalizedOptions,
+  serializedKey: string,
+): void {
+  if (state.storageWarningsLogged.has(serializedKey)) return;
+  state.storageWarningsLogged.add(serializedKey);
+  log(state, options, 'sidecar-storage-error', { draftKey: serializedKey });
+}
+
+function normalizeSidecar(parsed: Partial<DraftBase>): DraftBase {
+  const revision =
+    typeof parsed.revision === 'string' && parsed.revision.length > 0 ? parsed.revision : null;
+  const instanceId =
+    typeof parsed.instanceId === 'string' && parsed.instanceId.length > 0
+      ? parsed.instanceId
+      : null;
+  const source =
+    parsed.source === 'startup-scan' || parsed.source === 'observed-read'
+      ? parsed.source
+      : 'draft-write';
+  const unknown = parsed.unknown === true || revision === null || instanceId === null;
+  return {
+    revision: unknown ? null : revision,
+    unknown,
+    beforeTreeKey: typeof parsed.beforeTreeKey === 'string' ? parsed.beforeTreeKey : null,
+    source,
+    instanceId,
+  };
+}
+
+function readPersistedSidecar(serializedKey: string): DraftBase | null {
+  try {
+    const raw = window.sessionStorage.getItem(sidecarStorageKey(serializedKey));
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return null;
+    return normalizeSidecar(parsed as Partial<DraftBase>);
+  } catch {
+    return null;
+  }
+}
+
+function listPersistedSidecarKeys(): string[] {
+  const out: string[] = [];
+  try {
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const storageKey = window.sessionStorage.key(i);
+      if (!storageKey || !storageKey.startsWith(SIDECAR_PREFIX)) continue;
+      try {
+        out.push(decodeURIComponent(storageKey.slice(SIDECAR_PREFIX.length)));
+      } catch {
+        // Ignore malformed keys.
+      }
+    }
+  } catch {
+    // sessionStorage is unavailable; in-memory state is authoritative.
+  }
+  return out;
+}
+
+function writePersistedSidecar(
+  state: InternalState,
+  options: NormalizedOptions,
+  serializedKey: string,
+  value: DraftBase,
+): void {
+  try {
+    window.sessionStorage.setItem(sidecarStorageKey(serializedKey), JSON.stringify(value));
+  } catch {
+    logStorageFailure(state, options, serializedKey);
+  }
+}
+
+function removePersistedSidecar(
+  state: InternalState,
+  options: NormalizedOptions,
+  serializedKey: string,
+): void {
+  try {
+    window.sessionStorage.removeItem(sidecarStorageKey(serializedKey));
+  } catch {
+    logStorageFailure(state, options, serializedKey);
+  }
+}
+
+function setDraftBase(
+  state: InternalState,
+  options: NormalizedOptions,
+  serializedKey: string,
+  value: DraftBase,
+): void {
+  state.draftBases.set(serializedKey, value);
+  writePersistedSidecar(state, options, serializedKey, value);
+}
+
+function clearDraftBase(
+  state: InternalState,
+  options: NormalizedOptions,
+  serializedKey: string,
+): void {
+  state.draftBases.delete(serializedKey);
+  removePersistedSidecar(state, options, serializedKey);
+}
+
+function getRecordInstanceId(value: unknown): string | null {
+  if (!isRecord(value)) return null;
+  const id = value[DRAFT_INSTANCE_FIELD];
+  return typeof id === 'string' && id.length > 0 ? id : null;
+}
+
+function getBeforeTreeKey(value: unknown): string | null {
+  if (!isRecord(value)) return null;
+  const before = value.beforeTreeKey;
+  return typeof before === 'string' ? before : null;
+}
+
+function baseMatchesRecord(base: DraftBase | null, recordId: string | null): boolean {
+  return Boolean(base && recordId && base.instanceId === recordId);
+}
+
+function createInstanceId(state: InternalState): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+  } catch {
+    // Fall through to a non-crypto unique id.
+  }
+  instanceCounter += 1;
+  return `ksb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${instanceCounter}-${state.events.length}`;
+}
+
+function attachDraftInstance(value: unknown, instanceId: string): unknown {
+  if (isRecord(value)) {
+    return { ...value, [DRAFT_INSTANCE_FIELD]: instanceId };
+  }
+  return value;
+}
+
 function idbStoreInfo(store: IDBObjectStore): { dbName: string; storeName: string } | null {
   try {
     return { dbName: store.transaction.db.name, storeName: store.name };
   } catch {
     return null;
   }
+}
+
+function isDraftStore(store: IDBObjectStore): boolean {
+  const info = idbStoreInfo(store);
+  return Boolean(info && info.dbName === DRAFT_DB && info.storeName === DRAFT_STORE);
 }
 
 function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
@@ -275,6 +394,88 @@ function openDraftDatabase(): Promise<IDBDatabase> {
   });
 }
 
+function rawDraftGet(store: IDBObjectStore, key: unknown): IDBRequest {
+  if (!rawIdbGet) throw new Error('IndexedDB get hook was not initialized');
+  return rawIdbGet.call(store, key as IDBValidKey) as IDBRequest;
+}
+
+function rawDraftPut(store: IDBObjectStore, value: unknown, key: unknown): IDBRequest {
+  if (!rawIdbPut) throw new Error('IndexedDB put hook was not initialized');
+  return rawIdbPut.call(store, value, key as IDBValidKey) as IDBRequest;
+}
+
+async function readRawDraftRecord(key: unknown): Promise<unknown> {
+  const db = await openDraftDatabase();
+  try {
+    if (!db.objectStoreNames.contains(DRAFT_STORE)) return undefined;
+    const tx = db.transaction(DRAFT_STORE, 'readonly');
+    const done = transactionDone(tx);
+    const request = rawDraftGet(tx.objectStore(DRAFT_STORE), key);
+    const [value] = await Promise.all([requestToPromise(request), done]);
+    return value;
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // Ignore close errors.
+    }
+  }
+}
+
+async function writeRawDraftRecord(key: unknown, value: unknown): Promise<void> {
+  const db = await openDraftDatabase();
+  try {
+    if (!db.objectStoreNames.contains(DRAFT_STORE)) {
+      throw new Error('Draft object store is missing');
+    }
+    const tx = db.transaction(DRAFT_STORE, 'readwrite');
+    const done = transactionDone(tx);
+    rawDraftPut(tx.objectStore(DRAFT_STORE), value, key);
+    await done;
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // Ignore close errors.
+    }
+  }
+}
+
+async function restoreTabDraftOnConflict(
+  state: InternalState,
+  options: NormalizedOptions,
+  serializedKey: string,
+): Promise<void> {
+  const snapshot = state.tabDrafts.get(serializedKey);
+  if (!snapshot) return;
+  try {
+    const current = await readRawDraftRecord(snapshot.key);
+    const currentId = getRecordInstanceId(current);
+    if (currentId !== snapshot.base.instanceId) {
+      await writeRawDraftRecord(snapshot.key, snapshot.record);
+      log(state, options, 'update-conflict-restored-draft', {
+        draftKey: serializedKey,
+        previousInstancePresent: currentId !== null,
+        revisionPresent: snapshot.base.revision !== null,
+        unknown: snapshot.base.unknown,
+      });
+    } else {
+      log(state, options, 'update-conflict-draft-already-present', {
+        draftKey: serializedKey,
+        revisionPresent: snapshot.base.revision !== null,
+        unknown: snapshot.base.unknown,
+      });
+    }
+    // The restored record is this exact snapshot instance again.
+    setDraftBase(state, options, serializedKey, { ...snapshot.base });
+  } catch (error) {
+    log(state, options, 'update-conflict-restore-error', {
+      draftKey: serializedKey,
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 async function scanExistingDrafts(state: InternalState, options: NormalizedOptions): Promise<void> {
   let db: IDBDatabase | null = null;
   try {
@@ -285,18 +486,55 @@ async function scanExistingDrafts(state: InternalState, options: NormalizedOptio
     const keysPromise = requestToPromise(store.getAllKeys());
     const valuesPromise = requestToPromise(store.getAll());
     const [keys, values] = await Promise.all([keysPromise, valuesPromise, transactionDone(tx)]);
+    const existingKeys = new Set<string>();
     for (let i = 0; i < keys.length; i += 1) {
       const serialized = serializeKey(keys[i]);
-      if (readSidecar(serialized)) continue;
-      const value = values[i] as { beforeTreeKey?: unknown } | undefined;
-      const beforeTreeKey = typeof value?.beforeTreeKey === 'string' ? value.beforeTreeKey : null;
-      writeSidecar(serialized, {
-        revision: null,
-        unknown: true,
-        beforeTreeKey,
-        source: 'startup-scan',
-      });
-      log(state, options, 'draft-scan-marked-unknown', { draftKey: serialized });
+      existingKeys.add(serialized);
+      const record = values[i];
+      const recordId = getRecordInstanceId(record);
+      const beforeTreeKey = getBeforeTreeKey(record);
+      const persisted = readPersistedSidecar(serialized);
+      if (persisted && baseMatchesRecord(persisted, recordId)) {
+        const base: DraftBase = {
+          ...persisted,
+          beforeTreeKey: persisted.beforeTreeKey ?? beforeTreeKey,
+          instanceId: recordId,
+        };
+        setDraftBase(state, options, serialized, base);
+        log(state, options, 'draft-scan-preserved-base', {
+          draftKey: serialized,
+          revisionPresent: base.revision !== null,
+          unknown: base.unknown,
+          instanceIdPresent: recordId !== null,
+        });
+      } else {
+        const base: DraftBase = {
+          revision: null,
+          unknown: true,
+          beforeTreeKey,
+          source: 'startup-scan',
+          instanceId: recordId,
+        };
+        setDraftBase(state, options, serialized, base);
+        log(
+          state,
+          options,
+          persisted ? 'draft-scan-identity-mismatch' : 'draft-scan-marked-unknown',
+          {
+            draftKey: serialized,
+            instanceIdPresent: recordId !== null,
+            sidecarInstancePresent: Boolean(persisted?.instanceId),
+            sidecarRevisionPresent: Boolean(persisted?.revision),
+          },
+        );
+      }
+    }
+    // Reconcile persisted sidecars with actual draft records: discard
+    // orphaned sidecars left behind after a draft was discarded/deleted.
+    for (const serialized of listPersistedSidecarKeys()) {
+      if (existingKeys.has(serialized)) continue;
+      removePersistedSidecar(state, options, serialized);
+      log(state, options, 'draft-scan-removed-orphaned-sidecar', { draftKey: serialized });
     }
   } catch (error) {
     log(state, options, 'draft-scan-error', {
@@ -330,37 +568,64 @@ function patchIndexedDb(state: InternalState, options: NormalizedOptions): () =>
   ) {
     return () => {};
   }
+  rawIdbGet = originalGet as unknown as typeof IDBObjectStore.prototype.get;
+  rawIdbPut = originalPut as unknown as typeof IDBObjectStore.prototype.put;
+  rawIdbDelete = originalDelete as unknown as typeof IDBObjectStore.prototype.delete;
 
   const patchedGet = function patchedGet(this: IDBObjectStore, ...args: unknown[]): unknown {
     const request = originalGet.apply(this, args) as IDBRequest;
-    const info = idbStoreInfo(this);
-    if (info && info.dbName === DRAFT_DB && info.storeName === DRAFT_STORE) {
+    if (isDraftStore(this)) {
       const serialized = serializeKey(args[0]);
       request.addEventListener('success', () => {
-        const value = request.result as { beforeTreeKey?: unknown } | undefined;
+        const value = request.result as unknown;
         const hasValue = value !== undefined && value !== null;
-        if (hasValue) {
-          state.restoredKeys.add(serialized);
-          const existing = readSidecar(serialized);
-          if (!existing) {
-            const beforeTreeKey =
-              typeof value.beforeTreeKey === 'string' ? value.beforeTreeKey : null;
-            writeSidecar(serialized, {
-              revision: null,
-              unknown: true,
-              beforeTreeKey,
-              source: 'observed-read',
-            });
-            log(state, options, 'draft-read-marked-unknown', { draftKey: serialized });
-          } else {
-            log(state, options, 'draft-read-restored-with-base', {
-              draftKey: serialized,
-              revisionPresent: existing.revision !== null,
-              unknown: existing.unknown,
-            });
-          }
-        } else {
+        if (!hasValue) {
           log(state, options, 'draft-read-empty', { draftKey: serialized });
+          return;
+        }
+        const recordId = getRecordInstanceId(value);
+        const beforeTreeKey = getBeforeTreeKey(value);
+        state.restoredKeys.add(serialized);
+        let base = state.draftBases.get(serialized) ?? null;
+        if (!base) {
+          const persisted = readPersistedSidecar(serialized);
+          if (persisted && baseMatchesRecord(persisted, recordId)) {
+            base = {
+              ...persisted,
+              beforeTreeKey: persisted.beforeTreeKey ?? beforeTreeKey,
+              instanceId: recordId,
+            };
+          }
+        }
+        if (base && baseMatchesRecord(base, recordId)) {
+          if (!state.draftBases.has(serialized)) {
+            setDraftBase(state, options, serialized, base);
+          }
+          log(state, options, 'draft-read-restored-with-base', {
+            draftKey: serialized,
+            revisionPresent: base.revision !== null,
+            unknown: base.unknown,
+            instanceIdPresent: recordId !== null,
+          });
+        } else {
+          const hadDifferentBase = base !== null || readPersistedSidecar(serialized) !== null;
+          const unknownBase: DraftBase = {
+            revision: null,
+            unknown: true,
+            beforeTreeKey,
+            source: 'observed-read',
+            instanceId: recordId,
+          };
+          setDraftBase(state, options, serialized, unknownBase);
+          log(
+            state,
+            options,
+            hadDifferentBase ? 'draft-read-identity-mismatch' : 'draft-read-marked-unknown',
+            {
+              draftKey: serialized,
+              instanceIdPresent: recordId !== null,
+            },
+          );
         }
       });
     }
@@ -368,67 +633,104 @@ function patchIndexedDb(state: InternalState, options: NormalizedOptions): () =>
   };
 
   const patchedPut = function patchedPut(this: IDBObjectStore, ...args: unknown[]): unknown {
-    const result = originalPut.apply(this, args);
-    const info = idbStoreInfo(this);
-    if (info && info.dbName === DRAFT_DB && info.storeName === DRAFT_STORE) {
-      const value = args[0] as { beforeTreeKey?: unknown } | undefined;
-      const serialized = serializeKey(args[1]);
-      const beforeTreeKey = typeof value?.beforeTreeKey === 'string' ? value.beforeTreeKey : null;
-      const existing = readSidecar(serialized);
-      if (existing && state.restoredKeys.has(serialized)) {
-        // Keystatic spuriously deletes a restored draft on mount and re-saves it
-        // with the current tree's beforeTreeKey. Keep the original base revision
-        // (or unknown marker) across both operations.
-        log(state, options, 'draft-put-kept-original-base', {
-          draftKey: serialized,
-          keptRevisionPresent: existing.revision !== null,
-          keptUnknown: existing.unknown,
-          tabRevisionPresent: state.revision !== null,
-        });
-      } else if (state.restoredKeys.has(serialized)) {
-        // Restored draft without a sidecar: fail closed; never adopt the tab's
-        // current revision.
-        writeSidecar(serialized, {
-          revision: null,
-          unknown: true,
-          beforeTreeKey,
-          source: 'observed-read',
-        });
+    if (!isDraftStore(this)) {
+      return originalPut.apply(this, args);
+    }
+    const value = args[0];
+    const key = args[1];
+    const serialized = serializeKey(key);
+    const beforeTreeKey = getBeforeTreeKey(value);
+    const existing = state.draftBases.get(serialized) ?? null;
+    const restored = state.restoredKeys.has(serialized);
+    let base: DraftBase;
+    if (restored) {
+      // This page restored a draft for this key. Keystatic spuriously deletes
+      // it on mount and then re-saves it with the *current* tree's
+      // beforeTreeKey. Keep the draft's original base revision (or unknown
+      // marker) across both; never adopt the tab's current revision.
+      const prior = existing ?? {
+        revision: null,
+        unknown: true,
+        beforeTreeKey,
+        source: 'observed-read' as const,
+        instanceId: null,
+      };
+      const unknown = prior.unknown || !prior.revision;
+      base = {
+        revision: unknown ? null : prior.revision,
+        unknown,
+        beforeTreeKey,
+        source: prior.source,
+        instanceId: null,
+      };
+    } else {
+      // Fresh edit in this tab (including the first edit after discarding a
+      // draft and reloading): bind it to this tab's immutable context base.
+      // Any orphaned sidecar from an earlier draft is deliberately overwritten.
+      const unknown = state.revision === null;
+      base = {
+        revision: unknown ? null : state.revision,
+        unknown,
+        beforeTreeKey,
+        source: 'draft-write',
+        instanceId: null,
+      };
+    }
+    const instanceId = createInstanceId(state);
+    base = { ...base, instanceId };
+    const storedValue = attachDraftInstance(value, instanceId);
+    const result = originalPut.apply(this, [storedValue, key]);
+    // Bind the sidecar and recovery copy to the exact persisted record instance
+    // in the same synchronous turn as the IndexedDB put is enqueued.
+    setDraftBase(state, options, serialized, base);
+    state.tabDrafts.set(serialized, {
+      key: Array.isArray(key) ? key.slice() : key,
+      record: storedValue,
+      base: { ...base },
+    });
+    if (restored) {
+      if (base.unknown) {
         log(state, options, 'draft-put-kept-unknown-base', { draftKey: serialized });
       } else {
-        // Fresh edit in this tab (including after discarding a draft and
-        // reloading): bind to this tab's current revision. Orphaned sidecars
-        // from earlier drafts are deliberately overwritten.
-        const revision = state.revision;
-        writeSidecar(serialized, {
-          revision,
-          unknown: revision === null,
-          beforeTreeKey,
-          source: 'draft-write',
-        });
-        log(state, options, 'draft-put-recorded-base', {
+        log(state, options, 'draft-put-kept-original-base', {
           draftKey: serialized,
-          revisionPresent: revision !== null,
-          unknown: revision === null,
+          keptRevisionPresent: true,
+          keptUnknown: false,
+          tabRevisionPresent: state.revision !== null,
         });
       }
+    } else {
+      log(state, options, 'draft-put-recorded-base', {
+        draftKey: serialized,
+        revisionPresent: base.revision !== null,
+        unknown: base.unknown,
+      });
     }
     return result;
   };
 
   const patchedDelete = function patchedDelete(this: IDBObjectStore, ...args: unknown[]): unknown {
     const result = originalDelete.apply(this, args);
-    const info = idbStoreInfo(this);
-    if (info && info.dbName === DRAFT_DB && info.storeName === DRAFT_STORE) {
+    if (isDraftStore(this)) {
       const serialized = serializeKey(args[0]);
-      // Keystatic 0.6.10 calls delDraft on mount before its async hasChanged
-      // check resolves, even when a restored draft is displayed. Preserve the
-      // sidecar; fresh edits overwrite orphaned sidecars after reload, and
-      // successful updates clear the sidecar explicitly.
-      log(state, options, 'draft-delete-observed-preserved-base', {
-        draftKey: serialized,
-        hadSidecar: readSidecar(serialized) !== null,
-      });
+      state.tabDrafts.delete(serialized);
+      if (state.restoredKeys.has(serialized)) {
+        // Keystatic 0.6.10 calls delDraft on mount before its async hasChanged
+        // check resolves, even when a restored draft is displayed. Preserve the
+        // base here; a successful update clears it explicitly and a reload
+        // reconciles orphaned sidecars for absent draft records.
+        log(state, options, 'draft-delete-observed-preserved-base', {
+          draftKey: serialized,
+          hadSidecar: state.draftBases.has(serialized),
+        });
+      } else {
+        const hadSidecar = state.draftBases.has(serialized);
+        clearDraftBase(state, options, serialized);
+        log(state, options, 'draft-delete-cleared-base', {
+          draftKey: serialized,
+          hadSidecar,
+        });
+      }
     }
     return result;
   };
@@ -441,6 +743,15 @@ function patchIndexedDb(state: InternalState, options: NormalizedOptions): () =>
     if (proto.get === patchedGet) proto.get = originalGet;
     if (proto.put === patchedPut) proto.put = originalPut;
     if (proto.delete === patchedDelete) proto.delete = originalDelete;
+    if (rawIdbGet === (originalGet as unknown as typeof IDBObjectStore.prototype.get)) {
+      rawIdbGet = null;
+    }
+    if (rawIdbPut === (originalPut as unknown as typeof IDBObjectStore.prototype.put)) {
+      rawIdbPut = null;
+    }
+    if (rawIdbDelete === (originalDelete as unknown as typeof IDBObjectStore.prototype.delete)) {
+      rawIdbDelete = null;
+    }
   };
 }
 
@@ -509,9 +820,12 @@ function buildRequest(
 
 function patchFetch(state: InternalState, options: NormalizedOptions): () => void {
   const originalFetch = window.fetch;
+  const boundFetch = originalFetch.bind(window);
   const treePath = options.basePath === '' ? '/tree' : `${options.basePath}/tree`;
   const blobPrefix = options.basePath === '' ? '/blob/' : `${options.basePath}/blob/`;
   const updatePath = options.basePath === '' ? '/update' : `${options.basePath}/update`;
+  const isEditorPath = (pathname: string): boolean =>
+    pathname === treePath || pathname.startsWith(blobPrefix) || pathname === updatePath;
 
   const patchedFetch = async function patchedFetch(
     input: RequestInfo | URL,
@@ -521,25 +835,61 @@ function patchFetch(state: InternalState, options: NormalizedOptions): () => voi
     try {
       url = resolveRequestUrl(input);
     } catch {
-      return originalFetch.call(window, input, init);
+      return boundFetch(input as RequestInfo, init);
+    }
+    // Scope interception to this editor's origin. Foreign-origin requests are
+    // never modified and never affect this tab's revision/base state.
+    if (url.origin !== window.location.origin) {
+      if (isEditorPath(url.pathname)) {
+        log(state, options, 'foreign-origin-request-passthrough', {
+          origin: url.origin,
+          path: url.pathname,
+        });
+      }
+      return boundFetch(input as RequestInfo, init);
     }
     const method = (
       init?.method ?? (input instanceof Request ? input.method : 'GET')
     ).toUpperCase();
 
     if (url.pathname === treePath && method === 'GET') {
+      // The editor loads its tree (and therefore its edit base) once per page
+      // context. Bind only the first-initiated tree request; subsequent or
+      // overlapping tree reads are unused by the mounted editor and must never
+      // replace its immutable edit base.
+      const firstTreeRequest = !state.treeRequestStarted;
+      if (firstTreeRequest) state.treeRequestStarted = true;
       const request = buildRequest(input, init, {});
-      const response = await originalFetch.call(window, request);
-      if (response.ok) {
-        const token = response.headers.get(options.revisionHeader);
-        state.revision = token !== null && token.length > 0 ? token : null;
-        log(state, options, 'tree-response-bound', {
-          revisionPresent: state.revision !== null,
-          status: response.status,
-        });
+      let response: Response;
+      try {
+        response = await boundFetch(request);
+      } catch (error) {
+        if (firstTreeRequest) {
+          state.revision = null;
+          log(state, options, 'tree-request-failed', {
+            message: error instanceof Error ? error.name : 'unknown',
+          });
+        }
+        throw error;
+      }
+      if (firstTreeRequest) {
+        if (response.ok) {
+          const token = response.headers.get(options.revisionHeader);
+          state.revision = token !== null && token.length > 0 ? token : null;
+          log(state, options, 'tree-response-bound', {
+            revisionPresent: state.revision !== null,
+            status: response.status,
+          });
+        } else {
+          state.revision = null;
+          log(state, options, 'tree-response-failed', { status: response.status });
+        }
       } else {
-        state.revision = null;
-        log(state, options, 'tree-response-failed', { status: response.status });
+        log(state, options, 'tree-response-ignored', {
+          status: response.status,
+          revisionPresent: state.revision !== null,
+          ignoredTokenPresent: Boolean(response.headers.get(options.revisionHeader)),
+        });
       }
       return response;
     }
@@ -548,7 +898,7 @@ function patchFetch(state: InternalState, options: NormalizedOptions): () => voi
       const extra: Record<string, string> = {};
       if (state.revision !== null) extra[options.revisionHeader] = state.revision;
       const request = buildRequest(input, init, extra);
-      const response = await originalFetch.call(window, request);
+      const response = await boundFetch(request);
       log(state, options, 'blob-request', {
         path: url.pathname,
         revisionAttached: state.revision !== null,
@@ -560,13 +910,18 @@ function patchFetch(state: InternalState, options: NormalizedOptions): () => voi
     if (url.pathname === updatePath && method === 'POST') {
       const locationDraftKey = draftKeyFromLocation(window.location);
       const serializedKey = locationDraftKey === null ? null : serializeKey(locationDraftKey);
-      const sidecar = serializedKey === null ? null : readSidecar(serializedKey);
+      const base = serializedKey === null ? null : (state.draftBases.get(serializedKey) ?? null);
+      const restored = serializedKey === null ? false : state.restoredKeys.has(serializedKey);
 
-      if (sidecar !== null && (sidecar.unknown || sidecar.revision === null)) {
+      if (
+        serializedKey !== null &&
+        ((base !== null && (base.unknown || !base.revision)) || (base === null && restored))
+      ) {
         log(state, options, 'update-blocked-unknown-draft-base', {
-          ...(serializedKey !== null ? { draftKey: serializedKey } : {}),
-          source: sidecar.source,
+          draftKey: serializedKey,
+          source: base?.source ?? 'restored-without-base',
         });
+        await restoreTabDraftOnConflict(state, options, serializedKey);
         return new Response(UNKNOWN_DRAFT_BASE_MESSAGE, {
           status: 409,
           statusText: 'Conflict',
@@ -579,8 +934,8 @@ function patchFetch(state: InternalState, options: NormalizedOptions): () => voi
       }
 
       let token: string | null;
-      if (sidecar !== null && sidecar.revision !== null) {
-        token = sidecar.revision;
+      if (base !== null && base.revision !== null) {
+        token = base.revision;
         log(state, options, 'update-uses-draft-base-revision', {
           ...(serializedKey !== null ? { draftKey: serializedKey } : {}),
           matchesTabRevision: token === state.revision,
@@ -590,7 +945,7 @@ function patchFetch(state: InternalState, options: NormalizedOptions): () => voi
         token = state.revision;
         log(state, options, 'update-uses-tab-revision', {
           ...(serializedKey !== null ? { draftKey: serializedKey } : {}),
-          hasSidecar: sidecar !== null,
+          hasSidecar: base !== null,
           revisionPresent: token !== null,
         });
       }
@@ -598,31 +953,38 @@ function patchFetch(state: InternalState, options: NormalizedOptions): () => voi
       const extra: Record<string, string> = {};
       if (token !== null) extra[options.revisionHeader] = token;
       const request = buildRequest(input, init, extra);
-      const response = await originalFetch.call(window, request);
+      const response = await boundFetch(request);
       if (response.ok) {
         const newToken = response.headers.get(options.revisionHeader);
         state.revision = newToken !== null && newToken.length > 0 ? newToken : null;
         if (serializedKey !== null) {
-          // The saved context is reconciled with the new commit; future edits
-          // in this tab bind to the new revision.
+          // The saved context is now reconciled with the new commit; the draft
+          // (if any) is being cleared/replaced by Keystatic. Future edits in
+          // this tab bind to the new revision.
           state.restoredKeys.delete(serializedKey);
-          removeSidecar(serializedKey);
+          state.tabDrafts.delete(serializedKey);
+          clearDraftBase(state, options, serializedKey);
         }
         log(state, options, 'update-committed', {
           status: response.status,
           newRevisionBound: state.revision !== null,
         });
       } else {
-        // Fail closed: preserve the existing revision, never retry or rebase.
+        // Fail closed: preserve the existing revision/base, never retry/rebase,
+        // and restore this tab's latest draft snapshot if the shared IndexedDB
+        // record was deleted or replaced while this tab was editing.
         log(state, options, 'update-rejected', {
           status: response.status,
           conflict: response.headers.get('x-keystatic-conflict'),
         });
+        if (serializedKey !== null) {
+          await restoreTabDraftOnConflict(state, options, serializedKey);
+        }
       }
       return response;
     }
 
-    return originalFetch.call(window, input, init);
+    return boundFetch(input as RequestInfo, init);
   };
 
   window.fetch = patchedFetch as typeof window.fetch;
@@ -651,7 +1013,11 @@ export async function installKeystaticBridgeClient(
   const state: InternalState = {
     revision: null,
     events: [],
+    treeRequestStarted: false,
     restoredKeys: new Set<string>(),
+    draftBases: new Map<string, DraftBase>(),
+    tabDrafts: new Map<string, DraftSnapshot>(),
+    storageWarningsLogged: new Set<string>(),
   };
   const restoreIdb = patchIndexedDb(state, normalized);
   const restoreFetch = patchFetch(state, normalized);
@@ -663,13 +1029,12 @@ export async function installKeystaticBridgeClient(
     getRevision: () => state.revision,
     getDraftBase: (draftKey) => {
       const serialized = typeof draftKey === 'string' ? draftKey : serializeKey(draftKey);
-      const sidecar = readSidecar(serialized);
-      return sidecar === null ? null : { ...sidecar };
+      const sidecar = state.draftBases.get(serialized);
+      return sidecar === null || sidecar === undefined ? null : { ...sidecar };
     },
     listDraftBases: () => {
-      const entries = listSidecars();
       const out: Record<string, DraftBase> = {};
-      for (const [key, value] of Object.entries(entries)) out[key] = { ...value };
+      for (const [key, value] of state.draftBases) out[key] = { ...value };
       return out;
     },
     getEvents: () => state.events.map((event) => ({ ...event })),
