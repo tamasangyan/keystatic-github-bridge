@@ -7,7 +7,7 @@ A standalone package that lets editors use the existing Keystatic UI with site c
 
 Background and acceptance criteria: [tamasangyan/levine#15](https://github.com/tamasangyan/levine/issues/15).
 
-The editor-only browser concurrency adapter (`/client`) is implemented from the proven Stage 2 concurrency gate, which recorded **PASS without fork** for exactly `@keystatic/core@0.6.10` in PR #19 / branch `feat/protocol-concurrency-gate` ([gate report](https://github.com/tamasangyan/keystatic-github-bridge/blob/feat/protocol-concurrency-gate/docs/concurrency-gate.md)). The gate branch is not merged here; `/client` productionizes its design without depending on the spike code.
+The editor-only browser concurrency adapter (`/client`) is implemented from the proven Stage 2 concurrency gate, which recorded **PASS without fork** for exactly `@keystatic/core@0.6.10` ([gate report](docs/concurrency-gate.md), [protocol contract](docs/protocol-0.6.10.md)). `/client` productionizes the corrected gate adapter design without depending on the spike code.
 
 ## Exports
 
@@ -257,11 +257,11 @@ npm run check             # typecheck + lint + format check + tests + build
 
 Browser tests require Chromium for Playwright; install it once with `npx playwright install chromium` (CI uses `npx playwright install --with-deps chromium` in a dedicated job). No secrets, registry credentials, or live GitHub writes are used.
 
-CI (`.github/workflows/ci.yml`) runs install, typecheck, lint, format check, tests with coverage thresholds, and build on Node 20/22/24 plus the Next.js fixture build on Node 22, and a separate `browser-concurrency` job that installs Chromium and runs `npm run test:browser`. There is no publish/release workflow or registry credential configuration.
+CI (`.github/workflows/ci.yml`) runs install, typecheck, lint, format check, tests with coverage thresholds, and build on Node 20/22/24 plus the Next.js fixture build on Node 22, and a separate `browser-concurrency` job that installs Chromium and runs `npm run test:browser`. Root lint/Prettier explicitly ignore `spikes/**` because the self-contained protocol/concurrency spike has its own tooling and lockfile. The separate `.github/workflows/protocol-gate.yml` workflow runs the spike's locked install, Chromium setup and `npm run verify` (38 Playwright/contract tests) on pull requests and pushes to `main`. There is no publish/release workflow or registry credential configuration.
 
 ## Pending work and open decisions
 
 - **#4 (open):** GitHub App-only vs. fine-grained PAT, npm namespace/name, and license choice. The package stays private and `UNLICENSED`; no license file is present, and no concrete PAT adapter was added.
 - **#12+:** Runnable examples, portability checks against a second schema, compatibility matrix, release documentation, and publication are out of scope for this work. The package has not been published.
 - **Version widening:** Only `@keystatic/core@0.6.10` is supported. Any upgrade must re-run the browser concurrency matrix and protocol checks; the adapter is intentionally version-coupled and is not a stable Keystatic protocol guarantee.
-- The Stage 2 gate report and protocol contract live on PR #19 / `feat/protocol-concurrency-gate`; they are referenced here and not copied or merged into this branch.
+- The Stage 2 gate report and protocol contract live in [docs/concurrency-gate.md](docs/concurrency-gate.md) and [docs/protocol-0.6.10.md](docs/protocol-0.6.10.md); the self-contained spike that proves them lives in `spikes/protocol-concurrency` with its own `protocol-gate` CI workflow.

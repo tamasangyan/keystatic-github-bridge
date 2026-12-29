@@ -20,11 +20,11 @@ The protocol is an undocumented, internal, version-specific compatibility surfac
 
 All three operations are same-origin `fetch()` calls made by the browser editor relative to `/api/keystatic/*`.
 
-| Operation | Method and path | Browser request headers (observed) |
-|---|---|---|
-| Tree | `GET /api/keystatic/tree` | `no-cors: 1`, `accept: */*` |
-| Blob | `GET /api/keystatic/blob/{sha}/{path}` | `no-cors: 1`, `accept: */*` |
-| Update | `POST /api/keystatic/update` | `no-cors: 1`, `content-type: application/json`, `accept: */*` |
+| Operation | Method and path                        | Browser request headers (observed)                            |
+| --------- | -------------------------------------- | ------------------------------------------------------------- |
+| Tree      | `GET /api/keystatic/tree`              | `no-cors: 1`, `accept: */*`                                   |
+| Blob      | `GET /api/keystatic/blob/{sha}/{path}` | `no-cors: 1`, `accept: */*`                                   |
+| Update    | `POST /api/keystatic/update`           | `no-cors: 1`, `content-type: application/json`, `accept: */*` |
 
 Notes:
 
@@ -51,7 +51,12 @@ Notes:
   { "path": "content", "mode": "040000", "type": "tree", "sha": "<40-hex>" },
   { "path": "content/posts", "mode": "040000", "type": "tree", "sha": "<40-hex>" },
   { "path": "content/posts/hello-world.json", "mode": "100644", "type": "blob", "sha": "<40-hex>" },
-  { "path": "public/images/posts/hello-world/cover.png", "mode": "100644", "type": "blob", "sha": "<40-hex>" }
+  {
+    "path": "public/images/posts/hello-world/cover.png",
+    "mode": "100644",
+    "type": "blob",
+    "sha": "<40-hex>"
+  }
 ]
 ```
 
@@ -67,11 +72,11 @@ Exact shape and rules verified by fixture and contract tests:
 
 ### Status and error bodies
 
-| Status | Body | When |
-|---|---|---|
-| `200` | JSON array | Success |
-| `400` | `Bad Request` | Missing `no-cors: 1` (official local API and stub) |
-| `404` | `Not Found` | Unknown route/method |
+| Status | Body          | When                                               |
+| ------ | ------------- | -------------------------------------------------- |
+| `200`  | JSON array    | Success                                            |
+| `400`  | `Bad Request` | Missing `no-cors: 1` (official local API and stub) |
+| `404`  | `Not Found`   | Unknown route/method                               |
 
 In guarded mode the same `200` response also carries `x-keystatic-revision` (see `docs/concurrency-gate.md`).
 
@@ -82,7 +87,7 @@ In guarded mode the same `200` response also carries `x-keystatic-revision` (see
 The unmodified local UI constructs the URL with a template literal and does **not** call `encodeURIComponent` on the path:
 
 ```js
-fetch(`/api/keystatic/blob/${oid}/${filepath}`, { headers: { 'no-cors': '1' } })
+fetch(`/api/keystatic/blob/${oid}/${filepath}`, { headers: { 'no-cors': '1' } });
 ```
 
 - `oid` is the blob `sha` from the tree entry.
@@ -95,17 +100,17 @@ The official local handler parses `url.pathname` by stripping `/api/keystatic/`,
 
 Observed browser behavior (captured in the fixture and contract tests):
 
-| Input path aspect | Wire/URL result | Server resolution / limitation |
-|---|---|---|
-| Space in filename (`space name.png`) | Browser encodes as `space%20name.png`; fixture captures `/blob/<sha>/public/images/posts/hello-world/space%20name.png` | Decodes to `space name.png`; verified `200` |
-| Non-ASCII UTF-8 (`café image.png`) | Browser percent-encodes UTF-8 bytes (`caf%C3%A9%20image.png`) | `decodeURIComponent` resolves correctly; verified `200` |
-| `?` in filename | Browser treats remainder as query string; `url.pathname` omits it | Unmodified UI cannot fetch such a file (path is truncated at `?`); schema/bridge must reject or encode |
-| `#` in filename | Browser treats remainder as fragment; fragments are never sent to the server | Unmodified UI cannot fetch such a file; must be rejected |
-| `%` malformed escape | `decodeURIComponent` throws | Bridge returns `400 Bad Request` (official handler would throw); reject percent signs in filenames |
-| Empty segments / trailing slash (`a//b`, `a/`) | `filter(Boolean)` drops empty segments | Normalized; do not rely on it for path security |
-| Encoded slash (`%2F`) | Decoded inside a segment before joining | Ambiguous path handling; bridge validates decoded path strictly |
-| `..` or `.` segments, backslash, NUL/control chars | Encoded or raw | Rejected with `400` (bridge/local safety rules) |
-| Allowed directories | Schema-derived in official local API (`getAllowedDirectories(config)`) | Official checks `allowedDirectories.some(prefix => filepath.startsWith(prefix))`; the stub supports an explicit allowlist with directory-prefix or exact-file matching. Production must derive this from the Keystatic schema and reject ambiguous/traversal paths. |
+| Input path aspect                                  | Wire/URL result                                                                                                        | Server resolution / limitation                                                                                                                                                                                                                                      |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Space in filename (`space name.png`)               | Browser encodes as `space%20name.png`; fixture captures `/blob/<sha>/public/images/posts/hello-world/space%20name.png` | Decodes to `space name.png`; verified `200`                                                                                                                                                                                                                         |
+| Non-ASCII UTF-8 (`café image.png`)                 | Browser percent-encodes UTF-8 bytes (`caf%C3%A9%20image.png`)                                                          | `decodeURIComponent` resolves correctly; verified `200`                                                                                                                                                                                                             |
+| `?` in filename                                    | Browser treats remainder as query string; `url.pathname` omits it                                                      | Unmodified UI cannot fetch such a file (path is truncated at `?`); schema/bridge must reject or encode                                                                                                                                                              |
+| `#` in filename                                    | Browser treats remainder as fragment; fragments are never sent to the server                                           | Unmodified UI cannot fetch such a file; must be rejected                                                                                                                                                                                                            |
+| `%` malformed escape                               | `decodeURIComponent` throws                                                                                            | Bridge returns `400 Bad Request` (official handler would throw); reject percent signs in filenames                                                                                                                                                                  |
+| Empty segments / trailing slash (`a//b`, `a/`)     | `filter(Boolean)` drops empty segments                                                                                 | Normalized; do not rely on it for path security                                                                                                                                                                                                                     |
+| Encoded slash (`%2F`)                              | Decoded inside a segment before joining                                                                                | Ambiguous path handling; bridge validates decoded path strictly                                                                                                                                                                                                     |
+| `..` or `.` segments, backslash, NUL/control chars | Encoded or raw                                                                                                         | Rejected with `400` (bridge/local safety rules)                                                                                                                                                                                                                     |
+| Allowed directories                                | Schema-derived in official local API (`getAllowedDirectories(config)`)                                                 | Official checks `allowedDirectories.some(prefix => filepath.startsWith(prefix))`; the stub supports an explicit allowlist with directory-prefix or exact-file matching. Production must derive this from the Keystatic schema and reject ambiguous/traversal paths. |
 
 Because the unmodified editor cannot encode `#`, `?`, or `%` in media names, this is a documented protocol limitation, not something the bridge can fix without a Keystatic change. Site schemas and upload validation must keep filenames/slugs in a safe character set.
 
@@ -120,13 +125,13 @@ Because the unmodified editor cannot encode `#`, `?`, or `%` in media names, thi
 
 ### Status and error bodies
 
-| Status | Body | When |
-|---|---|---|
-| `200` | Raw bytes | Path + sha belong to the snapshot |
-| `400` | `Bad Request` | Missing `no-cors: 1`, invalid/unsafe path, bad percent escape |
-| `404` | `Not Found` | Path absent from snapshot or sha does not match contents (including stale sha in a newer snapshot) |
-| `428` | `Revision required: ...` | Guarded mode only: missing revision header |
-| `400` / `403` | `Conflict: ...` / `Revision required...` | Guarded mode only: malformed/invalid/wrong-branch revision token |
+| Status        | Body                                     | When                                                                                               |
+| ------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `200`         | Raw bytes                                | Path + sha belong to the snapshot                                                                  |
+| `400`         | `Bad Request`                            | Missing `no-cors: 1`, invalid/unsafe path, bad percent escape                                      |
+| `404`         | `Not Found`                              | Path absent from snapshot or sha does not match contents (including stale sha in a newer snapshot) |
+| `428`         | `Revision required: ...`                 | Guarded mode only: missing revision header                                                         |
+| `400` / `403` | `Conflict: ...` / `Revision required...` | Guarded mode only: malformed/invalid/wrong-branch revision token                                   |
 
 ## `POST /api/keystatic/update`
 
@@ -140,9 +145,7 @@ Because the unmodified editor cannot encode `#`, `?`, or `%` in media names, thi
   "additions": [
     { "path": "content/posts/hello-world.json", "contents": "<base64 of complete file bytes>" }
   ],
-  "deletions": [
-    { "path": "content/posts/old-file.json" }
-  ]
+  "deletions": [{ "path": "content/posts/old-file.json" }]
 }
 ```
 
@@ -171,17 +174,17 @@ Payload rules observed and verified:
 
 ### Status and error bodies
 
-| Status | Body | When |
-|---|---|---|
-| `200` | JSON tree array | Success |
-| `400` | `Bad Request` | Missing/incorrect `no-cors` or `content-type` |
-| `400` | `Bad data` | Invalid JSON, wrong/extra fields, invalid base64, unsafe/out-of-scope/duplicate/overlapping paths, empty update, too many entries/files |
-| `400` | `Cannot delete missing path: <path>` | Deletion target absent from base snapshot (bridge-specific strictness) |
-| `413` | `Payload too large` | Request body exceeds configured limit |
-| `404` | `Not Found` | Unknown route/method |
-| `428` | `Revision required: ...` | Guarded mode: missing `x-keystatic-revision` (checked before payload parsing) |
-| `400` / `403` | `Conflict: ...` | Guarded mode: malformed revision (`400`), invalid signature/wrong branch (`403`) |
-| `409` | `Conflict: the branch "main" changed since this page loaded its revision ...` | Guarded mode: stale revision/head/generation; nothing is written |
+| Status        | Body                                                                          | When                                                                                                                                    |
+| ------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `200`         | JSON tree array                                                               | Success                                                                                                                                 |
+| `400`         | `Bad Request`                                                                 | Missing/incorrect `no-cors` or `content-type`                                                                                           |
+| `400`         | `Bad data`                                                                    | Invalid JSON, wrong/extra fields, invalid base64, unsafe/out-of-scope/duplicate/overlapping paths, empty update, too many entries/files |
+| `400`         | `Cannot delete missing path: <path>`                                          | Deletion target absent from base snapshot (bridge-specific strictness)                                                                  |
+| `413`         | `Payload too large`                                                           | Request body exceeds configured limit                                                                                                   |
+| `404`         | `Not Found`                                                                   | Unknown route/method                                                                                                                    |
+| `428`         | `Revision required: ...`                                                      | Guarded mode: missing `x-keystatic-revision` (checked before payload parsing)                                                           |
+| `400` / `403` | `Conflict: ...`                                                               | Guarded mode: malformed revision (`400`), invalid signature/wrong branch (`403`)                                                        |
+| `409`         | `Conflict: the branch "main" changed since this page loaded its revision ...` | Guarded mode: stale revision/head/generation; nothing is written                                                                        |
 
 On any non-2xx update response the unmodified UI shows `await res.text()` in a critical Notice on the page and keeps the editor state/draft intact. In local-mode code there is **no automatic retry or rebase**; the GitHub GraphQL mode has separate `STALE_DATA` retry logic, which is not used by this protocol. Error bodies must therefore be plain, actionable text (HTML/JSON error pages would be shown verbatim).
 
@@ -208,7 +211,7 @@ The fixture seed repository is deterministic (`server/fixtures.ts`): JSON collec
 
 1. **Drafts live in IndexedDB**, database `keystatic`, object store `items`, keyed by arrays such as `["collection", collection, slug]`, `["collection-create", collection, ...optionalDuplicateSlug]`, and `["singleton", singleton]`. Collection/singleton draft values include `{ version: 1, savedAt, slug?, beforeTreeKey, files: Map<string, Uint8Array> }`; create drafts omit `beforeTreeKey`.
 2. **Drafts are written on every edit and are shared across tabs** of the same origin (IndexedDB is not per-tab). `beforeTreeKey` is derived from the entry's schema-relevant tree entries via `getTreeKey()` — it is a per-entry file/directory sha concatenation, **not** a branch revision, and cannot prove branch-wide concurrency.
-3. **Draft restore hazard in 0.6.10:** on page mount, `useHasChanged()` starts as `false` until async serialization completes, so the draft effect calls `delDraft(key)` even when a restored draft is on screen; it then re-saves the restored draft with the *new* current tree's `beforeTreeKey`. A restored draft therefore loses its original `beforeTreeKey` and can silently look like it belongs to the newer tree. The Stage 2 adapter works around this without modifying Keystatic by recording draft-base metadata per tab (in-memory + best-effort `sessionStorage`) bound to the exact persisted draft record instance via `__ksbDraftInstanceId`, preserving it across that delete/rewrite, treating missing/mismatched identity as unknown, restoring the losing tab's draft on conflict, and ignoring later/unused tree reads; see `docs/concurrency-gate.md`.
+3. **Draft restore hazard in 0.6.10:** on page mount, `useHasChanged()` starts as `false` until async serialization completes, so the draft effect calls `delDraft(key)` even when a restored draft is on screen; it then re-saves the restored draft with the _new_ current tree's `beforeTreeKey`. A restored draft therefore loses its original `beforeTreeKey` and can silently look like it belongs to the newer tree. The Stage 2 adapter works around this without modifying Keystatic by recording draft-base metadata per tab (in-memory + best-effort `sessionStorage`) bound to the exact persisted draft record instance via `__ksbDraftInstanceId`, preserving it across that delete/rewrite, treating missing/mismatched identity as unknown, restoring the losing tab's draft on conflict, and ignoring later/unused tree reads; see `docs/concurrency-gate.md`.
 4. **Draft restore warning is UX only:** Keystatic shows a toast when `draft.treeKey` differs from the current `localTreeKey`, but it still allows saving over the newer branch; the local update payload has no stale check.
 5. **Image/asset normalization** as described above; `fields.image` media path includes the entry slug directory.
 6. **No protocol-level validation of branch freshness** and no atomic write in local mode; both are bridge responsibilities.
