@@ -26,19 +26,17 @@ The bridge serves the Keystatic local-editor protocol from your own server. Your
 
 ## Installation
 
-The package is not yet published to npm. Install it directly from a Git commit or branch:
+```sh
+npm install keystatic-github-bridge
+```
+
+You can also install directly from a Git commit or branch:
 
 ```sh
 npm install github:tamasangyan/keystatic-github-bridge#<commit-sha>
 ```
 
 Installing from Git runs the package's `prepare` script (`npm run build`) to produce `dist` before packaging. Package managers that block dependency build scripts, such as pnpm 10+, must explicitly approve the resolved Git package before installation.
-
-Once the package is published to npm, install it with:
-
-```sh
-npm install keystatic-github-bridge
-```
 
 ## Quick start
 
@@ -403,7 +401,6 @@ Browser tests require Chromium for Playwright. Install it once with `npx playwri
 - **Restored draft conflicts** — restored drafts with unknown or mismatched bases are conservatively blocked; there is no automatic merge or rebase. IndexedDB drafts are shared origin-wide, so restoring a losing tab's conflict snapshot can overwrite a concurrently written record for the same key; this is inherent to unmodified Keystatic 0.6.10.
 - **Unsupported media filenames** — unmodified Keystatic 0.6.10 cannot represent media paths containing `#`, `?`, or `%` in its blob URL template; the bridge rejects such paths everywhere instead of guessing.
 - **XSS assumption** — like any browser-side integration, script injection in the editor origin can act as the editor. Keep content security headers, dependency hygiene, and output escaping in the host application.
-- **Publication and license** — the package has not been published to npm, and no open-source license has been selected yet (see [License](#license)).
 
 ## Contributing
 
@@ -416,4 +413,4 @@ Contributions are welcome. Please open an issue to discuss significant changes b
 
 ## License
 
-No license has been selected yet. `package.json` currently declares `"license": "UNLICENSED"` and the repository does not contain a `LICENSE` file, so the package is not yet licensed for redistribution or use by third parties. A license should be chosen and added before publishing to npm or accepting external use.
+Released under the [MIT License](LICENSE). Copyright (c) 2026 Tamás Angyan.

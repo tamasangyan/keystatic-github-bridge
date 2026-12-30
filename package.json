@@ -1,9 +1,25 @@
 {
   "name": "keystatic-github-bridge",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
   "description": "A framework-independent bridge that lets Keystatic edit GitHub-backed content through a signed, schema-scoped Fetch handler.",
-  "license": "UNLICENSED",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tamasangyan/keystatic-github-bridge.git"
+  },
+  "homepage": "https://github.com/tamasangyan/keystatic-github-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/tamasangyan/keystatic-github-bridge/issues"
+  },
+  "keywords": [
+    "keystatic",
+    "github",
+    "cms",
+    "content-management",
+    "git",
+    "nextjs",
+    "fetch-handler"
+  ],
   "type": "module",
   "engines": {
     "node": ">=20.9.0"
