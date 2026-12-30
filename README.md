@@ -15,13 +15,13 @@ The bridge serves the Keystatic local-editor protocol from your own server. Your
 - **Signed snapshot revisions** — reads and writes are pinned to HMAC-signed revisions, so stale saves fail with a clear conflict instead of overwriting newer work.
 - **Browser concurrency adapter** — per-tab revisions and draft-base tracking for unmodified Keystatic, with fail-closed handling of restored drafts and conflicts.
 - **Defense in depth** — required authentication, exact trusted origins, HTTPS enforcement, strict path validation, and configurable request limits.
-- **Zero runtime dependencies** — the core uses Web APIs and Node built-ins; `next` is an optional peer dependency.
+- **Zero runtime dependencies** — the core uses Web APIs and Node built-ins; `@keystatic/core@0.6.10` is a required peer dependency and `next` is optional.
 - **Local development mode** — explicit loopback HTTP support and an optional local filesystem backend for development.
 
 ## Requirements and compatibility
 
 - **Node.js** `>=20.9.0` on the server.
-- **Keystatic** — pinned to exactly `@keystatic/core@0.6.10` with `storage: { kind: 'local' }`. The local-editor protocol and the browser adapter are version-specific compatibility layers, not a stable Keystatic API.
+- **Keystatic** — required peer dependency pinned to exactly `@keystatic/core@0.6.10`, with `storage: { kind: 'local' }`. The local-editor protocol and the browser adapter are version-specific compatibility layers, not a stable Keystatic API.
 - **Next.js** (optional) — `>=14.0.0` for the `keystatic-github-bridge/next` adapter. The Next.js adapter supports the **Node.js runtime only**; Edge runtime is not supported. `keystatic-github-bridge/auth` uses only Web APIs and can run in Edge middleware.
 - **Module format** — ESM-only.
 - **GitHub credentials** — any server-side `CredentialProvider` can be used. A repository-scoped GitHub App installation-token provider is included. The credentials need permission to read repository contents and create commits on the configured branch (for a GitHub App: repository **Contents: Read and write**).
@@ -393,7 +393,7 @@ Browser tests require Chromium for Playwright. Install it once with `npx playwri
 
 ### CI
 
-`.github/workflows/ci.yml` runs install, typecheck, lint, format check, tests with coverage thresholds, and build on Node 20, 22, and 24, plus the Next.js fixture build on Node 22 and a separate `browser-concurrency` job that installs Chromium and runs `npm run test:browser`. `.github/workflows/protocol-gate.yml` runs the spike's locked install, Chromium setup, and `npm run verify` on pull requests and pushes to `main`. No publish or release workflow is configured.
+`.github/workflows/ci.yml` runs install, typecheck, lint, format check, tests with coverage thresholds, and build on Node 20, 22, and 24, plus the Next.js fixture build on Node 22 and a separate `browser-concurrency` job that installs Chromium and runs `npm run test:browser`. `.github/workflows/protocol-gate.yml` runs the spike's locked install, Chromium setup, and `npm run verify` on pull requests and pushes to `main`. `.github/workflows/release.yml` is a manual-dispatch release workflow that verifies the `package.json` version is unpublished, runs the repository checks, publishes to npm via OIDC trusted publishing, and creates the `v<version>` tag and GitHub Release.
 
 ## Limitations and notes
 

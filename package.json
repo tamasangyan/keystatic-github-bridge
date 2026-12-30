@@ -1,6 +1,6 @@
 {
   "name": "keystatic-github-bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A framework-independent bridge that lets Keystatic edit GitHub-backed content through a signed, schema-scoped Fetch handler.",
   "license": "MIT",
   "repository": {
@@ -55,6 +55,7 @@
     }
   },
   "peerDependencies": {
+    "@keystatic/core": "0.6.10",
     "next": ">=14.0.0"
   },
   "peerDependenciesMeta": {

@@ -1,0 +1,106 @@
+name: Release
+
+# Release workflow (manual dispatch only).
+#
+# To release: bump "version" in package.json on main, commit and push, then run
+# this workflow from the main branch. The workflow never bumps the version
+# itself. It refuses to run if that exact version is already published on npm
+# or if the v<version> tag already exists.
+#
+# Uses npm Trusted Publishing (OIDC) plus GITHUB_TOKEN for the tag/Release.
+# No NPM_TOKEN or NODE_AUTH_TOKEN secret is used or required.
+#
+# Failure recovery: npm publish happens before the tag and GitHub Release. If
+# publish succeeds but a later step fails, do not bump the version again; finish
+# the already-published version manually from main:
+#   git tag v<version> && git push origin v<version>
+#   gh release create v<version> --target <commit-sha> --generate-notes \
+#     --notes "Published to npm: https://www.npmjs.com/package/keystatic-github-bridge/v/<version>"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write # create the v<version> tag and GitHub Release
+  id-token: write # npm Trusted Publishing (OIDC)
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Publish release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout dispatched commit
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          # Trusted publishing requires Node >= 22.14.0 and npm CLI >= 11.5.1.
+          node-version: '24.x'
+
+      - name: Ensure npm CLI supports trusted publishing
+        run: |
+          npm install --global npm@^11.21.3
+          npm --version
+
+      - name: Verify main branch and unpublished version
+        id: version
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Release workflow must be dispatched from main (got ${GITHUB_REF})."
+            exit 1
+          fi
+          name="$(node -p "require('./package.json').name")"
+          version="$(node -p "require('./package.json').version")"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          if npm view "${name}@${version}" version --silent >/dev/null 2>&1; then
+            echo "::error::${name}@${version} is already published on npm; bump package.json in a commit and dispatch again."
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/v${version}" >/dev/null 2>&1; then
+            echo "::error::Tag v${version} already exists on origin; refusing to release."
+            exit 1
+          fi
+          echo "Preparing release of ${name}@${version} (tag v${version}) from ${GITHUB_SHA}."
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run checks and build
+        run: npm run check
+
+      - name: Build Next.js fixture
+        run: npm run test:next
+
+      - name: Verify package contents
+        run: npm pack --dry-run
+
+      - name: Publish to npm with OIDC trusted publishing
+        env:
+          # Write a registry-only user .npmrc; do NOT set registry-url in
+          # setup-node, which injects an _authToken placeholder that makes npm
+          # skip the OIDC token exchange.
+          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/.npmrc
+        run: |
+          unset NODE_AUTH_TOKEN NPM_TOKEN
+          printf 'registry=https://registry.npmjs.org/\n' > "$NPM_CONFIG_USERCONFIG"
+          npm publish --access public --provenance
+
+      - name: Create tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKAGE_NAME: ${{ steps.version.outputs.name }}
+          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          tag="v${PACKAGE_VERSION}"
+          gh release create "$tag" \
+            --target "$GITHUB_SHA" \
+            --title "$tag" \
+            --generate-notes \
+            --notes "Published to npm: https://www.npmjs.com/package/${PACKAGE_NAME}/v/${PACKAGE_VERSION}"
