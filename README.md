@@ -1,5 +1,7 @@
 # keystatic-github-bridge
 
+[![npm version](https://img.shields.io/npm/v/keystatic-github-bridge.svg)](https://www.npmjs.com/package/keystatic-github-bridge)
+
 A framework-independent bridge that lets editors use the unmodified Keystatic UI to edit GitHub-backed content through a signed, schema-scoped Fetch handler.
 
 The bridge serves the Keystatic local-editor protocol from your own server. Your site supplies the Keystatic schema, repository and branch, server-side authentication, and GitHub credentials. Editors never need GitHub accounts or repository access, and each save becomes a single atomic Git commit that your deployment pipeline can pick up.
@@ -25,6 +27,8 @@ The bridge serves the Keystatic local-editor protocol from your own server. Your
 - **GitHub credentials** — any server-side `CredentialProvider` can be used. A repository-scoped GitHub App installation-token provider is included. The credentials need permission to read repository contents and create commits on the configured branch (for a GitHub App: repository **Contents: Read and write**).
 
 ## Installation
+
+Install the [published package from npm](https://www.npmjs.com/package/keystatic-github-bridge):
 
 ```sh
 npm install keystatic-github-bridge
